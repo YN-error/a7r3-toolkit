@@ -92,7 +92,9 @@
 - `m2_deploy.py`（7,962 → 13,119 B）：stdout / stderr 日志镜像、pyusb 缺失导致的符号丢失修复、LUT 自动加载与风格包上传、`looks.bin` 覆盖、标记文件开关、异常栈捕获、`os._exit` 跳过 libusb finalizer
 - 新增 `quit.py`：上游没有「退出插件」入口
 - `deploy_ram.py`：`cmd_probe_lut` 增加 `rmmod` 超时保护与 `/proc/modules` 卸载复核；LUT 改为目录上传（`--lut-pack-dir`，默认 `prebuilt/lut`）
-- 自带 `android/A7R3Probe/`：一套安卓前端，与上游社区的 A7R3 Pro 方案（[PR #3](https://github.com/Kevin2651486613/a7r3-ram-extension-menu/pull/3)，未合并）互相独立
+- 自带 `android/A7R3Probe/`：一套安卓前端，与上游社区的 A7R3 Pro 方案（[PR #3](https://github.com/Kevin2651486613/a7r3-ram-extension-menu/pull/3)，未合并）互相独立。
+  **v1.6.0 起改名 `A7R3A INJECTOR`（包名 `com.a7r3a.injector`，与旧版/上游并存），
+  只支持 ILCE-7RM3A，SO / KO 固定使用内置资源**
 
 逐个文件的差异与行数见 [CHANGELOG.md](CHANGELOG.md#相对上游的完整差异)。
 
@@ -132,7 +134,7 @@ python tools/deploy_ram.py deploy --with-lut
 
 需要：安卓 8.0+、支持 OTG、OTG 转接线。
 
-1. 安装 `A7R3Probe` 单个 APK（v1.2.0 起运行时已内置，不再需要 Termux）
+1. 安装 `A7R3A INJECTOR` 单个 APK（原 A7R3Probe；内部已带 CPython，不需要 Termux）
 2. 相机开蓝牙 → 拔电池冷启动 → USB 设为「大容量存储」
 3. OTG 接手机，打开 CinePivot → 注入 → 一键注入
 

@@ -26,8 +26,8 @@ import usb1
 ROOT = Path(__file__).resolve().parents[2]
 PMCA_USB = ROOT / "tools" / "vendor" / "pmca" / "usb"
 
-SENSER_PID = 0x0336
-MSC_PID = 0x0BFF
+SENSER_PIDS = (0x02A9, 0x0336)      # Service Mode（A7R3A 同为 0x0336）
+MSC_PIDS = (0x0BFF, 0x0D99)         # 0BFF = A7R3, 0D99 = A7R3A
 AUTH_PACKET = 516  # cmd(2) + salt(2) + data(512)
 
 
@@ -43,18 +43,30 @@ def _load(name, filename):
 crypto = _load("pmca_crypto", "crypto.py")
 
 
+def _has_msc_interface(dev) -> bool:
+    """有些机身的大容量存储 PID 不固定，按接口类再兜底判一次。"""
+    try:
+        for cfg in dev:
+            for itf in cfg:
+                if itf.getClass() == 0x08:      # USB_CLASS_MASS_STORAGE
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def main(fd):
     ctx = usb1.USBContext(with_device_discovery=False)
     handle = ctx.wrapSysDevice(fd)
     dev = handle.getDevice()
     pid = dev.getProductID()
-    print("M1 pid 0x%04x" % pid)
+    print("M1 pid 0x%04x (MSC=%s)" % (pid, pid in MSC_PIDS))
 
-    if pid == SENSER_PID:
+    if pid in SENSER_PIDS:
         print("ALREADY_SERVICE: camera is already in Service Mode, run m2/inject instead")
         return 0
-    if pid != MSC_PID:
-        print("UNEXPECTED_PID: expected 0x0bff (Mass Storage)")
+    if pid not in MSC_PIDS and not _has_msc_interface(dev):
+        print("UNEXPECTED_PID: 0x%04x；期望大容量存储（A7R3 0x0bff / A7R3A 0x0d99）" % pid)
         return 1
 
     try:

@@ -8,6 +8,7 @@ import re
 import struct
 import sys
 import time
+import zlib
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -81,9 +82,36 @@ except Exception as exc:  # pragma: no cover - deferred until USB actions run
     SonySenserCamera = None  # type: ignore[assignment]
     SonySenserDevice = None  # type: ignore[assignment]
 
-LIBC_SVC_OFF = 0x00024F78
-LIBDL_DLOPEN_OFF = 0x00000BC9
-LIBDL_DLERROR_OFF = 0x00000E05
+# ---------------------------------------------------------------- model profiles
+# Two bodies, one deployer.  libc keeps the same svc gadget offset; only libdl
+# moved: A7R3A (fw 1.00) sits 0x18 lower than A7R3 (v3.10), which is why the
+# old hard-coded values drove the R3A into a bad call before.
+MODEL_PROFILES = {
+    "A7R3": {
+        "svc": 0x00024F78, "dlopen": 0x00000BC9, "dlerror": 0x00000E05,
+        "max_ram_looks": 18,
+        "so": "prebuilt/demo_native_tab7_ram.so",
+        "ko": "prebuilt/a7r3_fl4.ko",
+        "probe": "prebuilt/a7r3_lut_probe.ko",
+        "probe_module": "a7r3_lut_probe",
+        "lut_dir": "prebuilt/lut",
+    },
+    "A7R3A": {
+        "svc": 0x00024F78, "dlopen": 0x00000BB1, "dlerror": 0x00000DED,
+        "max_ram_looks": 64,
+        "so": "prebuilt/r3a/addon_lut.so",
+        "ko": "prebuilt/r3a/a7r3_fl4_r3a.ko",
+        "probe": "prebuilt/r3a/a7r3_fl4_r3a_probe.ko",
+        "probe_module": "a7r3_fl4_prb",
+        "lut_dir": "prebuilt/r3a/lut",
+    },
+}
+
+ACTIVE_MODEL = "A7R3"
+
+LIBC_SVC_OFF = MODEL_PROFILES[ACTIVE_MODEL]["svc"]
+LIBDL_DLOPEN_OFF = MODEL_PROFILES[ACTIVE_MODEL]["dlopen"]
+LIBDL_DLERROR_OFF = MODEL_PROFILES[ACTIVE_MODEL]["dlerror"]
 
 MAX_SO_BYTES = 4 * 1024 * 1024
 MIN_SO_BYTES = 4096
@@ -175,38 +203,89 @@ def validate_arm32_kmod_elf(ko_path: Path) -> bytes:
     return data
 
 
-def check_camera_model(dev, force: bool = False) -> None:
+def apply_model_profile(name: str) -> None:
+    """Point the deployer at one body: patch offsets + remember the choice."""
+    global LIBC_SVC_OFF, LIBDL_DLOPEN_OFF, LIBDL_DLERROR_OFF, ACTIVE_MODEL
+    prof = MODEL_PROFILES[name]
+    LIBC_SVC_OFF = prof["svc"]
+    LIBDL_DLOPEN_OFF = prof["dlopen"]
+    LIBDL_DLERROR_OFF = prof["dlerror"]
+    ACTIVE_MODEL = name
+
+
+def model_paths(name: str) -> dict[str, Path]:
+    """Default artifact paths for a body (all relative to the repo root)."""
+    prof = MODEL_PROFILES[name]
+    return {key: SDK_DIR / prof[key] for key in ("so", "ko", "probe", "lut_dir")}
+
+
+def _pick_model(model_str: str) -> str:
+    up = (model_str or "").upper()
+    # A7R3A must be tested first: "ILCE-7RM3A" contains "ILCE-7RM3".
+    if "ILCE-7RM3A" in up or "7RM3A" in up:
+        return "A7R3A"
+    if "ILCE-7RM3" in up or "7RM3" in up:
+        return "A7R3"
+    return ""
+
+
+def detect_camera_model(dev, force: bool = False) -> str:
+    """Identify the body, select its offsets and return the profile name.
+
+    Fails closed on an unknown body unless --force is given; the caller may
+    treat the returned name as authoritative.
+    """
     require_usb_runtime()
     cam = SonySenserCamera(dev)
     get_model = getattr(cam, "getModel", None)
     if not callable(get_model):
-        return
-    # Fail closed: if the model cannot be read, refuse to continue unless --force is given.
+        apply_model_profile("A7R3")
+        return ACTIVE_MODEL
+
     try:
         model_info = get_model()
     except Exception as exc:
         if force:
-            print(f"[!] 无法读取机身型号 ({exc})，已按 --force 跳过校验")
-            return
+            print(f"[!] 无法读取机身型号 ({exc})，已按 --force 使用 A7R3 偏移")
+            apply_model_profile("A7R3")
+            return ACTIVE_MODEL
         raise RuntimeError(
             f"无法读取机身型号，无法确认机型 ({exc})。"
-            "当前逆向偏移仅针对 ILCE-7RM3 v3.10；如确需强制实验，请传 --force。"
+            "当前偏移仅针对 ILCE-7RM3 v3.10 / ILCE-7RM3A fw1.00；如确需强制实验，请传 --force。"
         ) from exc
+
     model_str = str(model_info or "").strip()
     if not model_str:
         if force:
-            print("[!] 机身型号为空，已按 --force 跳过校验")
-            return
+            print("[!] 机身型号为空，已按 --force 使用 A7R3 偏移")
+            apply_model_profile("A7R3")
+            return ACTIVE_MODEL
         raise RuntimeError(
             "机身型号为空，无法确认机型。"
-            "当前逆向偏移仅针对 ILCE-7RM3 v3.10；如确需强制实验，请传 --force。"
+            "当前偏移仅针对 ILCE-7RM3 v3.10 / ILCE-7RM3A fw1.00；如确需强制实验，请传 --force。"
         )
+
     print(f"[*] 检测到机身型号信息: {model_str}")
-    if "ILCE-7RM3" not in model_str.upper() and not force:
-        raise RuntimeError(
-            f"机身型号校验未通过: {model_str!r} (当前逆向偏移仅针对 ILCE-7RM3 v3.10)。"
-            "如确需强制实验，请传 --force。"
-        )
+    name = _pick_model(model_str)
+    if not name:
+        if force:
+            print("[!] 未知机型，已按 --force 使用 A7R3 偏移")
+            name = "A7R3"
+        else:
+            raise RuntimeError(
+                f"机身型号校验未通过: {model_str!r}（仅支持 ILCE-7RM3 / ILCE-7RM3A）。"
+                "如确需强制实验，请传 --force。"
+            )
+    apply_model_profile(name)
+    prof = MODEL_PROFILES[name]
+    print(f"[*] 使用 {name} 偏移: dlopen={prof['dlopen']:#010x} "
+          f"dlerror={prof['dlerror']:#010x} svc={prof['svc']:#010x}")
+    return name
+
+
+def check_camera_model(dev, force: bool = False) -> str:
+    """Backward-compatible alias (older callers ignore the return value)."""
+    return detect_camera_model(dev, force=force)
 
 
 def open_usb_drivers():
@@ -603,22 +682,26 @@ def _run_insmod(sh, remote_ko: str, mod_name: str) -> str:
     return out
 
 
-def cmd_probe_lut(backend, sh, probe_ko: Path) -> int:
+def cmd_probe_lut(backend, sh, probe_ko: Path, module: str = "a7r3_lut_probe") -> int:
+    """Load the read-only site probe, print dmesg, then unload it.
+
+    A7R3 uses a7r3_lut_probe; A7R3A ships a7r3_fl4_prb (same DRYRUN build).
+    """
     ko_bytes = validate_arm32_kmod_elf(probe_ko)
     sh("echo -n 'keepalive' > /sys/power/wake_lock 2>/dev/null || true")
     check_tmpbt_space(sh, len(ko_bytes) + 4096)
     mods = sh("/bin/busybox cat /proc/modules 2>/dev/null || true")
-    if "a7r3_lut_probe " in mods:
-        sh("/sbin/rmmod a7r3_lut_probe 2>/dev/null || rmmod a7r3_lut_probe 2>/dev/null || true")
-    remote_ko = "/tmp_bt/a7r3_lut_probe.ko"
+    if f"{module} " in mods:
+        sh(f"/sbin/rmmod {module} 2>/dev/null || rmmod {module} 2>/dev/null || true")
+    remote_ko = f"/tmp_bt/{module}.ko"
     upload_tmpbt(backend, sh, remote_ko, ko_bytes)
-    _run_insmod(sh, remote_ko, "a7r3_lut_probe")
-    print(sh("/bin/busybox dmesg | /bin/busybox grep a7r3_lut_probe | /bin/busybox tail -n 20 || true"))
+    _run_insmod(sh, remote_ko, module)
+    print(sh(f"/bin/busybox dmesg | /bin/busybox grep {module} | /bin/busybox tail -n 20 || true"))
 
     rc = 0
     try:
         rm_out = sh(
-            "/sbin/rmmod a7r3_lut_probe 2>&1 || rmmod a7r3_lut_probe 2>&1; "
+            f"/sbin/rmmod {module} 2>&1 || rmmod {module} 2>&1; "
             f"rm -f {remote_ko}; echo RMMOD_RC_$?",
             timeout=30,
         )
@@ -627,10 +710,10 @@ def cmd_probe_lut(backend, sh, probe_ko: Path) -> int:
         print(f"[!] rmmod 未在 30s 内返回: {exc}")
 
     try:
-        left = sh("/bin/busybox cat /proc/modules 2>/dev/null | /bin/busybox grep a7r3_lut_probe || true", timeout=8)
+        left = sh(f"/bin/busybox cat /proc/modules 2>/dev/null | /bin/busybox grep {module} || true", timeout=8)
     except Exception:
         left = "(终端无响应)"
-    if "a7r3_lut_probe" in left:
+    if module in left:
         print("[!] 探针模块仍在 /proc/modules 中。不要继续部署；请关机拔电池冷启动后再试。")
         rc = 2
     elif left == "(终端无响应)":
@@ -639,6 +722,98 @@ def cmd_probe_lut(backend, sh, probe_ko: Path) -> int:
     else:
         print("[+] 探针已卸载，相机可继续使用。")
     return rc
+
+
+CARD_FILESYSTEMS = ("vfat", "exfat", "msdos", "ntfs", "fuseblk")
+
+
+def merge_lut_packs(packs, max_looks: int = 64) -> bytes:
+    """Concatenate several ZVLOOK01 packs into the single-bundle form the menu
+    loader reads from /tmp_bt (the phone cannot always write the SD card)."""
+    header, entry = 20, 2156
+    body = bytearray()
+    n = 0
+    for name, data in packs:
+        if len(data) < header + 4 or data[:8] != b"ZVLOOK01":
+            raise ValueError(f"无效的 ZVLOOK01 LUT 包: {name}")
+        ver, cnt, esz = struct.unpack_from("<III", data, 8)
+        if ver != 1 or esz != entry or len(data) != header + cnt * entry + 4:
+            raise ValueError(f"LUT 包头/长度不符: {name}")
+        take = min(cnt, max_looks - n)
+        if take <= 0:
+            break
+        body += data[header:header + take * entry]
+        n += take
+        if n >= max_looks:
+            break
+    if not n:
+        raise ValueError("没有可合并的 LUT look")
+    out = bytearray(b"ZVLOOK01") + struct.pack("<III", 1, n, entry) + bytes(body)
+    out += struct.pack("<I", zlib.crc32(bytes(out)) & 0xFFFFFFFF)
+    return bytes(out)
+
+
+CARD_SKIP_PREFIXES = ("/etc", "/system", "/setting", "/lens", "/cert", "/log",
+                       "/tmp", "/proc", "/sys", "/dev", "/var", "/usr", "/bin")
+
+
+def find_card_mounts(sh) -> list[str]:
+    """只挑真正挂载了内存卡的目录。
+
+    机身固件把 /etc /setting /cert /lens 这些分区也挂成 vfat，按 fstype 收集会
+    把 LUT 拷到一堆系统分区里（实测出现过 /etc/LUT、/setting/LUT）。卡片上一定
+    有 DCIM（拍照目录），用它做判据，并排除系统路径。
+    """
+    try:
+        out = sh("/bin/busybox cat /proc/mounts 2>/dev/null || true")
+    except Exception:
+        return []
+    cands = []
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) < 3 or f[2].lower() not in CARD_FILESYSTEMS:
+            continue
+        mnt = f[1].replace("\\040", " ")
+        if mnt.startswith(CARD_SKIP_PREFIXES):
+            continue
+        if mnt not in cands:
+            cands.append(mnt)
+    cards = []
+    for mnt in cands:
+        probe = sh(f"/bin/busybox ls {mnt}/DCIM >/dev/null 2>&1; echo D_$?")
+        if "D_0" in probe:
+            cards.append(mnt)
+    if not cards:
+        print("[!] 没找到带 DCIM 的卡挂载点，跳过拷卡（LUT 仍在 /tmp_bt，本次生效）")
+    return cards
+
+
+def push_lut_to_card(sh, names, quiet: bool = False) -> bool:
+    """Copy /tmp_bt/<name> into <mount>/LUT so the card copy is up to date."""
+    mounts = find_card_mounts(sh)
+    if not mounts:
+        if not quiet:
+            print("[!] 相机 shell 看不到内存卡挂载点，跳过拷贝到卡"
+                  "（LUT 已放进 /tmp_bt，本次仍会生效）")
+        return False
+    copied = False
+    for mnt in mounts:
+        target = mnt.rstrip("/") + "/LUT"
+        made = sh(f"/bin/busybox mkdir -p {target} 2>/dev/null; echo MK_$?")
+        if "MK_0" not in made:
+            if not quiet:
+                print(f"[!] 无法创建 {target}，跳过 {mnt}")
+            continue
+        for name in names:
+            res = sh(f"/bin/busybox cp /tmp_bt/{name} {target}/{name} 2>&1; echo CP_$?")
+            if "CP_0" not in res:
+                if not quiet:
+                    print(f"[!] 拷贝 {name} -> {target} 失败: {res.strip()}")
+                continue
+            copied = True
+        if copied:
+            print(f"[+] LUT 已复制到 {target}（相机里点一次「刷新 SD 卡 LUT 包」即可读到）")
+    return copied
 
 
 def ensure_fl4_kmod_loaded(backend, sh, lut_ko: Path, bundle_path: Path | None,
@@ -663,6 +838,24 @@ def ensure_fl4_kmod_loaded(backend, sh, lut_ko: Path, bundle_path: Path | None,
             remote = "/tmp_bt/" + name
             upload_tmpbt(backend, sh, remote, data)
             print(f"[+] 已上传 {remote} ({len(data)} bytes)")
+        # 逐包上传 + 写索引：菜单 .so 按索引把每个包当独立 pack 读，
+        # 于是「SD 卡 LUT 包」里仍有包名（单一合并包只会显示「全部」）。
+        index = "\n".join(name for name, _ in packs) + "\n"
+        upload_tmpbt(backend, sh, "/tmp_bt/a7r3_packs.txt", index.encode("utf-8"))
+        print(f"[+] 已写包索引 /tmp_bt/a7r3_packs.txt ({len(packs)} 个包)")
+        # 仍上传合并包：旧版 .so 只认这一个文件，作为兼容兜底。
+        max_looks = MODEL_PROFILES[ACTIVE_MODEL]["max_ram_looks"]
+        merged = merge_lut_packs(packs, max_looks=max_looks)
+        if len(merged) <= MAX_TMPBT_UPLOAD_BYTES:
+            upload_tmpbt(backend, sh, "/tmp_bt/a7r3_looks.bin", merged)
+            looks = struct.unpack_from("<I", merged, 12)[0]
+            print(f"[+] 已上传合并包 /tmp_bt/a7r3_looks.bin "
+                  f"({len(merged)} bytes, {looks} looks, 上限 {max_looks})")
+        else:
+            print(f"[!] 合并包 {len(merged)} bytes 超过 /tmp_bt 上传上限，跳过 RAM 路径")
+        # Best effort: also drop them on the card so the camera reloads them
+        # from SD after a reboot (the RAM copy is gone then).
+        push_lut_to_card(sh, [name for name, _ in packs], quiet=True)
 
     mods = sh("/bin/busybox cat /proc/modules 2>/dev/null || true")
     if "a7r3_fl4 " in mods:
@@ -672,7 +865,9 @@ def ensure_fl4_kmod_loaded(backend, sh, lut_ko: Path, bundle_path: Path | None,
         check_tmpbt_space(sh, len(ko_bytes) + 4096)
         upload_tmpbt(backend, sh, "/tmp_bt/a7r3_fl4.ko", ko_bytes)
         _run_insmod(sh, "/tmp_bt/a7r3_fl4.ko", "a7r3_fl4")
-        print(f"[+] insmod /tmp_bt/a7r3_fl4.ko 成功 ({len(ko_bytes)} bytes)")
+        print(f"[+] insmod {ACTIVE_MODEL} 内核模块成功 ({len(ko_bytes)} bytes)")
+        print(f"[*] 机型档 {ACTIVE_MODEL}: {lut_ko.name}, RAM LUT 上限 "
+              f"{MODEL_PROFILES[ACTIVE_MODEL]['max_ram_looks']} looks")
     print(sh("/bin/busybox dmesg | /bin/busybox grep a7r3_fl4 | /bin/busybox tail -n 10 || true"))
 
 
@@ -706,6 +901,48 @@ def cmd_lut_stat(backend, sh) -> int:
     print(sh("/bin/busybox grep SDK_LUT /tmp_bt/addon.log 2>/dev/null | /bin/busybox tail -n 15 || true"))
     return 0
 
+
+
+R3A_PROBE_RE = re.compile(
+    r"a7r3_fl4: probe (\w+) @([0-9a-fA-F]{8}) (MATCH|MISMATCH)"
+)
+R3A_PROBE_SUM = re.compile(r"a7r3_fl4: probe done (\d+)/(\d+) matched")
+
+
+def probe_sites_r3a(backend, sh, probe_ko: Path) -> int:
+    """Load the A7R3A DRYRUN probe, print the five site verdicts, clean up.
+
+    The probe always unloads itself (init returns -22), so a non-zero insmod
+    exit code is expected and must not be treated as a hard failure.
+    """
+    ko_bytes = validate_arm32_kmod_elf(probe_ko)
+    check_tmpbt_space(sh, len(ko_bytes) + 4096)
+    remote = "/tmp_bt/a7r3_fl4_prb.ko"
+    upload_tmpbt(backend, sh, remote, ko_bytes)
+    sh(
+        'INSMOD=/sbin/insmod; [ -x "$INSMOD" ] || INSMOD=insmod; '
+        f"$INSMOD {remote} 2>&1; echo INSMOD_RC_$?"
+    )
+    out = sh("/bin/busybox dmesg | /bin/busybox tail -n 40 || true")
+    sh(f"/bin/busybox rm -f {remote} 2>/dev/null || true")
+
+    hits = R3A_PROBE_RE.findall(out)
+    if not hits:
+        print("[!] 站点探测没有输出（旧固件可能已加载过模块），跳过预检")
+        return 0
+    bad = []
+    for name, addr, verdict in hits:
+        print(f"    probe {name:<10} @{addr} {verdict}")
+        if verdict != "MATCH":
+            bad.append(name)
+    summary = R3A_PROBE_SUM.search(out)
+    if summary:
+        print(f"[*] 站点匹配 {summary.group(1)}/{summary.group(2)}")
+    if bad:
+        print(f"[!] 站点不匹配: {', '.join(bad)}")
+        return 5
+    print("[+] 5 个站点全部匹配")
+    return 0
 
 def cmd_deploy(
     backend,

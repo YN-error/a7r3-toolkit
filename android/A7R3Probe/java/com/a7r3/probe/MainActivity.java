@@ -1,4 +1,4 @@
-package com.a7r3.probe;
+package com.a7r3a.injector;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -13,8 +13,14 @@ import android.content.pm.PackageManager;
 import android.content.UriPermission;
 import android.content.res.ColorStateList;
 import android.database.Cursor;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -57,6 +63,9 @@ import android.widget.Toast;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.MessageDigest;
@@ -72,7 +81,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * v3: adds the Sony senser handshake that moves the camera from
- * mass-storage mode (PID 0x0BFF) into Service Mode (PID 0x0336).
+ * mass-storage mode (PID 0x0BFF / A7R3A 0x0D99) into Service Mode (PID 0x0336).
  *
  * The handshake is three challenge/response rounds plus a final status packet.
  * In MSC mode only the first 4 bytes of each challenge are hashed, so no key
@@ -87,10 +96,31 @@ public class MainActivity extends Activity {
     private static final String TAG = "A7R3PROBE";
     private static final int REQ_PICK_CAMERA = 1001;
     private static final String PREFS = "a7r3_probe";
+    /** 本 APK 只支持 ILCE-7RM3A（A7R3 支持已移除）。 */
+    private String mModel = "A7R3A";
     private static final String KEY_TREE = "camera_tree";
+    private static final String KEY_MODEL = "model";
+    private static final String KEY_ASSET_SOURCE = "asset_source";
+    private static final int REQ_PICK_SO = 1002;
+    private static final int REQ_PICK_KO = 1003;
     private static final int PAGE_MAIN = 0;
     private static final int PAGE_INJECT = 1;
     private static final int PAGE_PHOTO = 2;
+    private static final int PAGE_SETTINGS = 3;
+
+    // v1.6 palette：由「暗色模式」（白天 / 黑夜 / 跟随系统）决定
+    private int P_BG;
+    private int P_CARD;
+    private int P_TEXT;
+    private int P_MUTED;
+    private int P_LINE;
+    private int P_ACCENT;
+    private int P_SOFT;
+    private int P_LOG_BG;
+    private int P_LOG_TEXT;
+    private boolean mDark;
+    private static final String KEY_THEME = "theme_mode";
+    private String mThemeMode = "system";
 
     // Comic palette: ink on paper. Every accent collapses to black; hierarchy is
     // carried by weight, borders and shadows instead of hue.
@@ -113,6 +143,9 @@ public class MainActivity extends Activity {
     private TextView mStatus;
     private ScrollView mLogScroll;
     private TextView mInjectStatus;
+    private String mAssetSource = "builtin";
+    private TextView mAssetStatus;
+    private TextView[] mAssetPills;
     private TextView mPhotoLog;
     private ScrollView mPhotoLogScroll;
     private TextView mPhotoStatus;
@@ -124,6 +157,10 @@ public class MainActivity extends Activity {
     private View mMainPage;
     private View mInjectPage;
     private View mPhotoPage;
+    private View mSettingsPage;
+    private TextView[] mTabItems;
+    private TabIcon[] mTabIcons;
+    private CheckBox mCleanLut;
     private int mPage = PAGE_MAIN;
     private PhotoAdapter mPhotoAdapter;
     private final List<PhotoEntry> mPhotos = new ArrayList<>();
@@ -139,7 +176,13 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        mModel = "A7R3A";
+        mAssetSource = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString(KEY_ASSET_SOURCE, "builtin");
         super.onCreate(savedInstanceState);
+        Thread.setDefaultUncaughtExceptionHandler(
+                new CrashCatcher(this, Thread.getDefaultUncaughtExceptionHandler()));
+        try {
         mD = getResources().getDisplayMetrics().density;
         String savedTree = getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getString(KEY_TREE, null);
@@ -148,20 +191,7 @@ public class MainActivity extends Activity {
         }
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        int visibility = 0;
-        if (Build.VERSION.SDK_INT >= 23) {
-            getWindow().setStatusBarColor(C_BG);
-            visibility |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-        } else {
-            getWindow().setStatusBarColor(C_BG);
-        }
-        if (Build.VERSION.SDK_INT >= 26) {
-            getWindow().setNavigationBarColor(C_BG);
-            visibility |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-        } else {
-            getWindow().setNavigationBarColor(C_BG);
-        }
-        getWindow().getDecorView().setSystemUiVisibility(visibility);
+        applyPalette();
 
         mThumbCache = new LruCache<String, Bitmap>(
                 (int) (Runtime.getRuntime().maxMemory() / 8)) {
@@ -172,27 +202,139 @@ public class MainActivity extends Activity {
         };
         mThumbExecutor = Executors.newFixedThreadPool(2);
 
+        stage("页面: 开始构建");
         FrameLayout host = new FrameLayout(this);
-        host.setBackgroundColor(C_BG);
-        mMainPage = buildMainPage();
-        mInjectPage = buildInjectPage();
+        host.setBackgroundColor(P_BG);
+        mInjectPage = buildCleanInjectPage();
+        stage("页面: 注入页 OK");
         mPhotoPage = buildPhotoPage();
-        host.addView(mMainPage, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        host.addView(mInjectPage, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        host.addView(mPhotoPage, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        mInjectPage.setVisibility(View.GONE);
+        stage("页面: 图库页 OK");
+        mSettingsPage = buildSettingsPage();
+        stage("页面: 设置页 OK");
+        ViewGroup.LayoutParams full = new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        host.addView(mInjectPage, new FrameLayout.LayoutParams(full));
+        host.addView(mPhotoPage, new FrameLayout.LayoutParams(full));
+        host.addView(mSettingsPage, new FrameLayout.LayoutParams(full));
         mPhotoPage.setVisibility(View.GONE);
-        setContentView(host);
-        showPage(PAGE_MAIN);
+        mSettingsPage.setVisibility(View.GONE);
+
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackgroundColor(P_BG);
+        shell.addView(host, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        shell.addView(buildTabBar(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        setContentView(shell);
+        stage("页面: setContentView OK");
+        showPage(PAGE_INJECT);
         applyIntentExtras(getIntent());
+        log("就绪：相机设为「大容量存储」并 OTG 接上，点「一键注入」。");
+        stage("页面: 就绪");
+        SharedPreferences diagPrefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (diagPrefs.getInt("diag_ver", 0) < 2) {
+            // 旧版本留下的崩溃记录只对那次构建有意义，升级后清掉，避免误报。
+            diagPrefs.edit().remove("last_crash").putInt("diag_ver", 2).apply();
+        }
+        String lastCrash = diagPrefs.getString("last_crash", null);
+        String lastStage = getSharedPreferences(PREFS, MODE_PRIVATE).getString("last_stage", "");
+        if (lastCrash != null) {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .remove("last_crash").apply();
+            log("[!] 上次崩溃（阶段：" + lastStage + "）：\n" + lastCrash);
+            new AlertDialog.Builder(this)
+                    .setTitle("上次启动崩溃日志")
+                    .setMessage("阶段：" + lastStage + "\n\n" + lastCrash)
+                    .setPositiveButton("知道了", null)
+                    .show();
+        }
+        } catch (Throwable t) {
+            showStartupCrash(t);
+        }
+    }
 
-        setStatus("SCANNING", C_MUTED, 0xFFEFEFF4, 0);
+    private void stage(String s) {
+        try {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString("last_stage", s).commit();
+        } catch (Throwable ignored) {
+        }
+    }
 
-        setStatus("READY", C_GREEN, 0xFFE9F9EE, 0);
-        log("ready. 相机用 Mass Storage(0BFF) 接上，点「一键注入」，全部在本应用内完成。");
+    private void showStartupCrash(Throwable t) {
+        StringWriter sw = new StringWriter();
+        t.printStackTrace(new PrintWriter(sw));
+        String trace = sw.toString();
+        String path = "";
+        try {
+            File dir = getExternalFilesDir("crash");
+            if (dir == null) {
+                dir = new File(getFilesDir(), "crash");
+            }
+            if (!dir.isDirectory() && !dir.mkdirs()) {
+                throw new IOException("mkdir failed");
+            }
+            File f = new File(dir, "crash-" + System.currentTimeMillis() + ".txt");
+            FileOutputStream fos = new FileOutputStream(f);
+            fos.write(trace.getBytes(StandardCharsets.UTF_8));
+            fos.close();
+            path = f.getAbsolutePath();
+        } catch (Throwable ignored) {
+        }
+        try {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString("last_crash", trace.length() > 8000 ? trace.substring(0, 8000) : trace)
+                    .commit();
+        } catch (Throwable ignored) {
+        }
+        TextView tv = new TextView(this);
+        tv.setText("启动失败\n\n" + trace + (path.isEmpty() ? "" : "\n\n日志: " + path));
+        tv.setTextSize(10);
+        tv.setTextColor(0xFFB3261E);
+        tv.setBackgroundColor(0xFFFFFFFF);
+        tv.setPadding(24, 60, 24, 24);
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(0xFFFFFFFF);
+        sv.addView(tv);
+        setContentView(sv);
+    }
+
+    private static final class CrashCatcher implements Thread.UncaughtExceptionHandler {
+        private final Context ctx;
+        private final Thread.UncaughtExceptionHandler prev;
+
+        CrashCatcher(Context c, Thread.UncaughtExceptionHandler p) {
+            ctx = c;
+            prev = p;
+        }
+
+        @Override
+        public void uncaughtException(Thread th, Throwable t) {
+            try {
+                StringWriter sw = new StringWriter();
+                t.printStackTrace(new PrintWriter(sw));
+                String trace = sw.toString();
+                if (trace.length() > 8000) {
+                    trace = trace.substring(0, 8000);
+                }
+                ctx.getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString("last_crash", trace).commit();
+                File dir = ctx.getExternalFilesDir("crash");
+                if (dir == null) {
+                    dir = new File(ctx.getFilesDir(), "crash");
+                }
+                dir.mkdirs();
+                File f = new File(dir, "crash-" + System.currentTimeMillis() + ".txt");
+                FileOutputStream fos = new FileOutputStream(f);
+                fos.write(trace.getBytes(StandardCharsets.UTF_8));
+                fos.close();
+            } catch (Throwable ignored) {
+            }
+            if (prev != null) {
+                prev.uncaughtException(th, t);
+            }
+        }
     }
 
     private View buildMainPage() {
@@ -218,7 +360,7 @@ public class MainActivity extends Activity {
         headBox.setOrientation(LinearLayout.VERTICAL);
 
         TextView kicker = new TextView(this);
-        kicker.setText("SONY  ·  ILCE-7RM3");
+        kicker.setText("SONY  ·  ILCE-7RM3 / 7RM3A");
         kicker.setTextColor(0xFFFFFFFF);
         kicker.setTextSize(10);
         kicker.setLetterSpacing(0.18f);
@@ -319,7 +461,7 @@ public class MainActivity extends Activity {
         headBox.addView(inkRule, inkLp);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("v1.2.1");
+        subtitle.setText("v1.7.0");
         subtitle.setTextColor(0xFFB7B0A4);
         subtitle.setTextSize(12);
         subtitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -554,6 +696,628 @@ public class MainActivity extends Activity {
         parent.addView(card, cardLp);
     }
 
+
+    // ================= v1.6 clean UI (欢太工具箱 style) =================
+
+    private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+    private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+
+    private LinearLayout uiCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(rounded(P_CARD, 18f, 0, 0));
+        card.setPadding(dp(16), dp(2), dp(16), dp(2));
+        card.setElevation(dp(1));
+        return card;
+    }
+
+    private LinearLayout uiRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(14), 0, dp(14));
+        return row;
+    }
+
+    private View uiDivider() {
+        View v = new View(this);
+        v.setBackgroundColor(P_LINE);
+        v.setLayoutParams(new LinearLayout.LayoutParams(MATCH, Math.max(1, dp(1))));
+        return v;
+    }
+
+    private TextView uiKey(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(P_TEXT);
+        t.setTextSize(15);
+        return t;
+    }
+
+    private TextView uiValue(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(P_MUTED);
+        t.setTextSize(13.5f);
+        return t;
+    }
+
+    private TextView uiPrimary(String text) {
+        TextView b = new TextView(this);
+        b.setText(text);
+        b.setTextColor(0xFFFFFFFF);
+        b.setTextSize(16);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(12), dp(15), dp(12), dp(16));
+        b.setBackground(rounded(P_ACCENT, 13f, 0, 0));
+        b.setClickable(true);
+        return b;
+    }
+
+    private TextView uiOutline(String text) {
+        TextView b = new TextView(this);
+        b.setText(text);
+        b.setTextColor(P_TEXT);
+        b.setTextSize(15);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(12), dp(14), dp(12), dp(15));
+        b.setBackground(rounded(P_CARD, 13f, P_LINE, 1.4f));
+        b.setClickable(true);
+        return b;
+    }
+
+
+    private void applyPalette() {
+        mThemeMode = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString(KEY_THEME, "system");
+        boolean dark;
+        if ("light".equals(mThemeMode)) {
+            dark = false;
+        } else if ("dark".equals(mThemeMode)) {
+            dark = true;
+        } else {
+            dark = (getResources().getConfiguration().uiMode
+                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                    == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        }
+        mDark = dark;
+        if (dark) {
+            P_BG = 0xFF0F1013;
+            P_CARD = 0xFF1B1C20;
+            P_TEXT = 0xFFF3F4F6;
+            P_MUTED = 0xFF9698A1;
+            P_LINE = 0xFF2A2C32;
+            P_ACCENT = 0xFF7AA2FF;
+            P_SOFT = 0x337AA2FF;
+            P_LOG_BG = 0xFF141518;
+            P_LOG_TEXT = 0xFFC7C9D1;
+        } else {
+            P_BG = 0xFFF2F3F5;
+            P_CARD = 0xFFFFFFFF;
+            P_TEXT = 0xFF17171A;
+            P_MUTED = 0xFF8A8A8E;
+            P_LINE = 0xFFEDEDF0;
+            P_ACCENT = 0xFF2F6BFF;
+            P_SOFT = 0x142F6BFF;
+            P_LOG_BG = 0xFFF7F8FA;
+            P_LOG_TEXT = 0xFF3A3A3E;
+        }
+        getWindow().setStatusBarColor(P_BG);
+        getWindow().setNavigationBarColor(P_BG);
+        int vis = 0;
+        if (Build.VERSION.SDK_INT >= 23 && !dark) {
+            vis |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !dark) {
+            vis |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        }
+        getWindow().getDecorView().setSystemUiVisibility(vis);
+    }
+
+    private String themeLabel() {
+        if ("light".equals(mThemeMode)) {
+            return "白天";
+        }
+        if ("dark".equals(mThemeMode)) {
+            return "黑夜";
+        }
+        return "跟随系统";
+    }
+
+    private void chooseTheme() {
+        final String[] values = {"system", "light", "dark"};
+        final String[] names = {"跟随系统", "白天", "黑夜"};
+        int checked = 0;
+        for (int i = 0; i < values.length; i++) {
+            if (values[i].equals(mThemeMode)) {
+                checked = i;
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("暗色模式")
+                .setSingleChoiceItems(names, checked, (d, which) -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putString(KEY_THEME, values[which]).apply();
+                    d.dismiss();
+                    recreate();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private LinearLayout buildCleanLogPanel(boolean photo) {
+        LinearLayout card = uiCard();
+        LinearLayout head = uiRow();
+        TextView t = uiKey(photo ? "照片日志" : "运行日志");
+        t.setTextSize(13);
+        head.addView(t, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        TextView export = new TextView(this);
+        export.setText("导出");
+        export.setTextSize(12);
+        export.setTextColor(P_ACCENT);
+        export.setPadding(dp(8), dp(4), 0, dp(5));
+        export.setClickable(true);
+        head.addView(export);
+        card.addView(head);
+        card.addView(uiDivider());
+
+        TextView log = new TextView(this);
+        log.setTextSize(11);
+        log.setTextColor(P_LOG_TEXT);
+        log.setTypeface(Typeface.MONOSPACE);
+        log.setLineSpacing(dp(2), 1f);
+        log.setPadding(dp(2), dp(9), dp(2), dp(9));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(P_LOG_BG);
+        scroll.addView(log, new ScrollView.LayoutParams(MATCH, WRAP));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(MATCH, 0, 1f);
+        slp.topMargin = dp(6);
+        card.addView(scroll, slp);
+        if (photo) {
+            mPhotoLog = log;
+            mPhotoLogScroll = scroll;
+            export.setOnClickListener(v -> exportLogText(log, "photo-log"));
+        } else {
+            mLog = log;
+            mLogScroll = scroll;
+            export.setOnClickListener(v -> exportLogText(log, "run-log"));
+        }
+        return card;
+    }
+
+    private void exportLogText(TextView view, String prefix) {
+        String text = view == null ? "" : view.getText().toString();
+        if (text.trim().isEmpty()) {
+            toast("日志为空");
+            return;
+        }
+        try {
+            File dir = new File(getExternalFilesDir(null), "logs");
+            if (!dir.isDirectory() && !dir.mkdirs()) {
+                throw new IOException("无法创建 " + dir);
+            }
+            String ts = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+                    .format(new java.util.Date());
+            File out = new File(dir, prefix + "-" + ts + ".txt");
+            FileOutputStream fos = new FileOutputStream(out);
+            try {
+                fos.write(text.getBytes(StandardCharsets.UTF_8));
+            } finally {
+                fos.close();
+            }
+            toast("日志已导出：" + out.getAbsolutePath());
+            log("[+] 日志已导出: " + out.getAbsolutePath());
+        } catch (Throwable t) {
+            toast("导出失败：" + t.getMessage());
+        }
+    }
+
+    private View buildCleanInjectPage() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(P_BG);
+        scroll.setClipToPadding(false);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(18), dp(16), dp(16));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("一键注入扩展菜单");
+        title.setTextColor(P_TEXT);
+        title.setTextSize(23);
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        titleRow.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        mInjectStatus = new TextView(this);
+        mInjectStatus.setText("就绪");
+        mInjectStatus.setTextSize(11);
+        mInjectStatus.setTextColor(P_ACCENT);
+        mInjectStatus.setPadding(dp(9), dp(4), dp(9), dp(5));
+        mInjectStatus.setBackground(rounded(0x142F6BFF, 9f, 0, 0));
+        titleRow.addView(mInjectStatus);
+        root.addView(titleRow);
+
+        TextView sub = uiValue("纯内存注入 · 不改固件 · 断电即恢复");
+        sub.setTextSize(12);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        subLp.topMargin = dp(6);
+        root.addView(sub, subLp);
+
+        LinearLayout card = uiCard();
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        cardLp.topMargin = dp(16);
+        root.addView(card, cardLp);
+
+        LinearLayout r1 = uiRow();
+        r1.addView(uiKey("机型支持"), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        TextView v1 = uiValue("A7RM3A");
+        v1.setTextColor(P_TEXT);
+        r1.addView(v1);
+        card.addView(r1);
+        card.addView(uiDivider());
+
+        LinearLayout r2 = uiRow();
+        r2.addView(uiKey("SO / KO 来源"), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        TextView v2 = uiValue("内置（随 APK）");
+        v2.setTextColor(P_TEXT);
+        r2.addView(v2);
+        card.addView(r2);
+        card.addView(uiDivider());
+
+        LinearLayout r3 = new LinearLayout(this);
+        r3.setOrientation(LinearLayout.VERTICAL);
+        r3.setPadding(0, dp(12), 0, dp(10));
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        brLp.topMargin = dp(8);
+        TextView go = uiPrimary("一键注入");
+        go.setOnClickListener(x -> startInject(true));
+        TextView quit = uiOutline("退出插件");
+        quit.setOnClickListener(x -> startQuit());
+        btnRow.addView(go, new LinearLayout.LayoutParams(0, WRAP, 1.6f));
+        LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        qLp.leftMargin = dp(10);
+        btnRow.addView(quit, qLp);
+        r3.addView(btnRow);
+        card.addView(r3);
+
+        LinearLayout logCard = uiCard();
+        LinearLayout.LayoutParams lcLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lcLp.topMargin = dp(14);
+        root.addView(logCard, lcLp);
+        LinearLayout logHead = uiRow();
+        logHead.addView(uiKey("运行日志"), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        TextView export = new TextView(this);
+        export.setText("导出");
+        export.setTextSize(13);
+        export.setTextColor(P_ACCENT);
+        export.setPadding(dp(10), dp(4), 0, dp(4));
+        export.setClickable(true);
+        export.setOnClickListener(x -> exportLog());
+        logHead.addView(export);
+        logCard.addView(logHead);
+        logCard.addView(uiDivider());
+
+        mLog = new TextView(this);
+        mLog.setTextSize(11);
+        mLog.setTextColor(P_LOG_TEXT);
+        mLog.setTypeface(Typeface.MONOSPACE);
+        mLog.setLineSpacing(dp(2), 1f);
+        mLog.setPadding(dp(2), dp(10), dp(2), dp(10));
+        mLogScroll = new ScrollView(this);
+        mLogScroll.setBackgroundColor(P_LOG_BG);
+        mLogScroll.addView(mLog, new ScrollView.LayoutParams(MATCH, WRAP));
+        LinearLayout.LayoutParams lsLp = new LinearLayout.LayoutParams(MATCH, dp(250));
+        lsLp.topMargin = dp(8);
+        logCard.addView(mLogScroll, lsLp);
+
+        scroll.addView(root, new ScrollView.LayoutParams(MATCH, WRAP));
+        return scroll;
+    }
+
+    private View buildSettingsPage() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(P_BG);
+        scroll.setClipToPadding(false);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(18), dp(16), dp(16));
+
+        TextView title = new TextView(this);
+        title.setText("设置");
+        title.setTextColor(P_TEXT);
+        title.setTextSize(23);
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        root.addView(title);
+
+        LinearLayout card = uiCard();
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        cardLp.topMargin = dp(16);
+        root.addView(card, cardLp);
+
+        card.addView(settingsRow("软件版本",
+                "v" + Update.currentVersion(this), null));
+        card.addView(uiDivider());
+        card.addView(settingsRow("暗色模式", themeLabel(), this::chooseTheme));
+        card.addView(uiDivider());
+        card.addView(settingsRow("鸣谢 Kevin", "a7r3-ram-extension-menu",
+                () -> openUrl("https://github.com/Kevin2651486613/a7r3-ram-extension-menu")));
+        card.addView(uiDivider());
+        card.addView(settingsRow("鸣谢 YN", "a7r3-toolkit",
+                () -> openUrl("https://github.com/YN-error/a7r3-toolkit")));
+        card.addView(uiDivider());
+        card.addView(settingsRow("GitHub 仓库",
+                "1219864497a-tech/A7R3A-expanded-menu", this::openRepo));
+        card.addView(uiDivider());
+        card.addView(settingsRow("交流 QQ 群", "922040981", this::copyQq));
+        card.addView(uiDivider());
+        card.addView(settingsRow("检查版本更新", "", this::checkUpdate));
+
+        TextView foot = uiValue("只改内存、不写 Flash；非官方修改，仅面向个人自用。");
+        foot.setTextSize(11);
+        LinearLayout.LayoutParams footLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        footLp.topMargin = dp(16);
+        footLp.leftMargin = dp(4);
+        root.addView(foot, footLp);
+
+        scroll.addView(root, new ScrollView.LayoutParams(MATCH, WRAP));
+        return scroll;
+    }
+
+    private View settingsRow(String name, String value, Runnable action) {
+        LinearLayout row = uiRow();
+        row.addView(uiKey(name), new LinearLayout.LayoutParams(0, WRAP, 1f));
+        TextView v = uiValue(value);
+        v.setMaxLines(1);
+        row.addView(v);
+        TextView arrow = uiValue("›");
+        arrow.setTextSize(19);
+        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        aLp.leftMargin = dp(4);
+        row.addView(arrow, aLp);
+        if (action != null) {
+            row.setClickable(true);
+            row.setOnClickListener(x -> action.run());
+        }
+        return row;
+    }
+
+    private View buildTabBar() {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackgroundColor(P_CARD);
+
+        View line = new View(this);
+        line.setBackgroundColor(P_LINE);
+        wrap.addView(line, new LinearLayout.LayoutParams(MATCH, Math.max(1, dp(1))));
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setBackgroundColor(P_CARD);
+        bar.setPadding(dp(6), dp(6), dp(6), dp(8));
+
+        final int[] pages = {PAGE_INJECT, PAGE_PHOTO, PAGE_SETTINGS};
+        final String[] names = {"注入", "图库", "设置"};
+        mTabItems = new TextView[names.length];
+        mTabIcons = new TabIcon[names.length];
+        for (int i = 0; i < names.length; i++) {
+            final int page = pages[i];
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER);
+            item.setPadding(0, dp(4), 0, 0);
+            TabIcon icon = new TabIcon(this, i, P_ACCENT, P_MUTED);
+            item.addView(icon, new LinearLayout.LayoutParams(dp(22), dp(22)));
+            TextView label = new TextView(this);
+            label.setText(names[i]);
+            label.setTextSize(11);
+            label.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(WRAP, WRAP);
+            lp.topMargin = dp(3);
+            item.addView(label, lp);
+            item.setClickable(true);
+            item.setOnClickListener(v -> showPage(page));
+            bar.addView(item, new LinearLayout.LayoutParams(0, WRAP, 1f));
+            mTabItems[i] = label;
+            mTabIcons[i] = icon;
+        }
+        wrap.addView(bar, new LinearLayout.LayoutParams(MATCH, WRAP));
+        updateTabs();
+        return wrap;
+    }
+
+    private void updateTabs() {
+        if (mTabItems == null) {
+            return;
+        }
+        final int[] pages = {PAGE_INJECT, PAGE_PHOTO, PAGE_SETTINGS};
+        for (int i = 0; i < mTabItems.length; i++) {
+            boolean on = pages[i] == mPage;
+            mTabItems[i].setTextColor(on ? P_ACCENT : P_MUTED);
+            if (mTabIcons != null) {
+                mTabIcons[i].setActive(on);
+            }
+        }
+    }
+
+    static class TabIcon extends View {
+        private final int kind;
+        private final int iconOn;
+        private final int iconOff;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private boolean active;
+
+        TabIcon(Context c, int kind, int on, int off) {
+            super(c);
+            this.kind = kind;
+            this.iconOn = on;
+            this.iconOff = off;
+        }
+
+        void setActive(boolean on) {
+            active = on;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            float c = Math.min(w, h) / 2f;
+            float cx = w / 2f;
+            float cy = h / 2f;
+            float r = c * 0.62f;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(2f, c * 0.16f));
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            paint.setColor(active ? iconOn : iconOff);
+            path.reset();
+            if (kind == 0) {
+                path.moveTo(cx, cy - r * 0.75f);
+                path.lineTo(cx, cy + r * 0.15f);
+                path.moveTo(cx - r * 0.45f, cy - r * 0.28f);
+                path.lineTo(cx, cy + r * 0.15f);
+                path.lineTo(cx + r * 0.45f, cy - r * 0.28f);
+                canvas.drawPath(path, paint);
+                canvas.drawLine(cx - r, cy + r * 0.75f, cx + r, cy + r * 0.75f, paint);
+                canvas.drawLine(cx - r, cy + r * 0.2f, cx - r, cy + r * 0.75f, paint);
+                canvas.drawLine(cx + r, cy + r * 0.2f, cx + r, cy + r * 0.75f, paint);
+            } else if (kind == 1) {
+                RectF box = new RectF(cx - r, cy - r * 0.8f, cx + r, cy + r * 0.8f);
+                canvas.drawRoundRect(box, c * 0.2f, c * 0.2f, paint);
+                canvas.drawCircle(cx - r * 0.4f, cy - r * 0.35f, c * 0.14f, paint);
+                path.moveTo(cx - r * 0.8f, cy + r * 0.5f);
+                path.lineTo(cx - r * 0.1f, cy - r * 0.1f);
+                path.lineTo(cx + r * 0.35f, cy + r * 0.35f);
+                path.lineTo(cx + r * 0.65f, cy + r * 0.05f);
+                path.lineTo(cx + r * 0.8f, cy + r * 0.5f);
+                canvas.drawPath(path, paint);
+            } else {
+                canvas.drawCircle(cx, cy, r * 0.6f, paint);
+                for (int i = 0; i < 6; i++) {
+                    double a = Math.PI * i / 3.0;
+                    float x1 = cx + (float) Math.cos(a) * r * 0.6f;
+                    float y1 = cy + (float) Math.sin(a) * r * 0.6f;
+                    float x2 = cx + (float) Math.cos(a) * r;
+                    float y2 = cy + (float) Math.sin(a) * r;
+                    canvas.drawLine(x1, y1, x2, y2, paint);
+                }
+            }
+        }
+    }
+
+    private void exportLog() {
+        String text = mLog == null ? "" : mLog.getText().toString();
+        if (text.trim().isEmpty()) {
+            toast("日志为空");
+            return;
+        }
+        try {
+            File dir = new File(getExternalFilesDir(null), "logs");
+            if (!dir.isDirectory() && !dir.mkdirs()) {
+                throw new IOException("无法创建 " + dir);
+            }
+            String ts = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+                    .format(new java.util.Date());
+            File out = new File(dir, "a7r3a-log-" + ts + ".txt");
+            FileOutputStream fos = new FileOutputStream(out);
+            try {
+                fos.write(text.getBytes(StandardCharsets.UTF_8));
+            } finally {
+                fos.close();
+            }
+            toast("日志已导出：" + out.getAbsolutePath());
+            log("[+] 日志已导出: " + out.getAbsolutePath());
+        } catch (Throwable t) {
+            toast("导出失败：" + t.getMessage());
+        }
+    }
+
+    private void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Throwable t) {
+            toast("打不开链接：" + t.getMessage());
+        }
+    }
+
+    private void openRepo() {
+        openUrl("https://github.com/1219864497a-tech/A7R3A-expanded-menu");
+    }
+
+    private void copyQq() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("QQ", "922040981"));
+            toast("QQ 群号已复制：922040981");
+        } catch (Throwable t) {
+            toast("复制失败：" + t.getMessage());
+        }
+    }
+
+    private void checkUpdate() {
+        toast("正在检查更新…");
+        new Thread(() -> {
+            try {
+                final Update.Info info = Update.latest();
+                final String cur = Update.currentVersion(MainActivity.this);
+                runOnUiThread(() -> {
+                    if (!Update.isNewer(info, cur)) {
+                        toast("已是最新版本 v" + cur);
+                        return;
+                    }
+                    showUpdateDialog(info, cur);
+                });
+            } catch (Throwable t) {
+                runOnUiThread(() -> toast("检查失败：" + t.getMessage()));
+            }
+        }, "a7r3-update").start();
+    }
+
+    private void showUpdateDialog(Update.Info info, String cur) {
+        new AlertDialog.Builder(this)
+                .setTitle("发现新版本 " + info.tag)
+                .setMessage("当前 v" + cur + "，最新 " + info.tag + "。\n是否从 GitHub 下载并安装？")
+                .setPositiveButton("下载安装", (d, w) -> downloadUpdate(info))
+                .setNegativeButton("稍后", null)
+                .show();
+    }
+
+    private void downloadUpdate(Update.Info info) {
+        log(">>> 下载更新 " + info.tag);
+        new Thread(() -> {
+            try {
+                final File apk = Update.download(MainActivity.this, info, this::log);
+                runOnUiThread(() -> {
+                    log("[+] 下载完成: " + apk.getAbsolutePath());
+                    try {
+                        Update.install(MainActivity.this, apk);
+                    } catch (Throwable t) {
+                        toast("无法拉起安装器：" + t.getMessage());
+                    }
+                });
+            } catch (Throwable t) {
+                runOnUiThread(() -> {
+                    log("!! 下载失败: " + t);
+                    toast("下载失败：" + t.getMessage());
+                });
+            }
+        }, "a7r3-download").start();
+    }
+
+    private void toast(String s) {
+        runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_SHORT).show());
+    }
+
     private View buildInjectPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -686,8 +1450,8 @@ public class MainActivity extends Activity {
         card.addView(lutWarn, warnLp);
 
         TextView lutHint = new TextView(this);
-        lutHint.setText("默认只注菜单，随时可用「退出插件」还原。勾选后追加 insmod a7r3_fl4.ko"
-                + " 与 6 包 60 条 LUT。");
+        lutHint.setText("默认只注菜单，随时可用「退出插件」还原。勾选后加载 A7R3A 内核模块"
+                + "（a7r3_fl4_r3a.ko）并注入 LUT，共 60 条。");
         lutHint.setTextColor(0xFF7A4A00);
         lutHint.setTextSize(11.5f);
         lutHint.setLineSpacing(0, 1.25f);
@@ -702,6 +1466,115 @@ public class MainActivity extends Activity {
             InkUi.collapse(lutHint, show, lutMore);
         };
 
+
+        TextView modelTitle = new TextView(this);
+        modelTitle.setText("机型");
+        modelTitle.setTextColor(C_TEXT);
+        modelTitle.setTextSize(13);
+        modelTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        LinearLayout.LayoutParams modelTitleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        modelTitleLp.topMargin = dp(12);
+        card.addView(modelTitle, modelTitleLp);
+
+        LinearLayout modelRow = new LinearLayout(this);
+        modelRow.setOrientation(LinearLayout.HORIZONTAL);
+        modelRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams modelRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        modelRowLp.topMargin = dp(6);
+        card.addView(modelRow, modelRowLp);
+
+        TextView modelPill = new TextView(this);
+        modelPill.setText("● ILCE-7RM3A");
+        modelPill.setTextSize(13);
+        modelPill.setTextColor(0xFFFFFFFF);
+        modelPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        modelPill.setGravity(Gravity.CENTER);
+        modelPill.setPadding(dp(10), dp(7), dp(10), dp(8));
+        modelPill.setBackground(rounded(C_RED, 3f, C_INK, 1.6f));
+        modelRow.addView(modelPill);
+
+        TextView modelHint = new TextView(this);
+        modelHint.setText("本版只支持 A7R3A");
+        modelHint.setTextColor(C_MUTED);
+        modelHint.setTextSize(11.5f);
+        LinearLayout.LayoutParams modelHintLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        modelHintLp.leftMargin = dp(8);
+        modelRow.addView(modelHint, modelHintLp);
+
+        // ---- SO / KO 来源：内置 / GitHub / 本地 ---------------------------
+        TextView assetTitle = new TextView(this);
+        assetTitle.setText("SO / KO 来源");
+        assetTitle.setTextColor(C_TEXT);
+        assetTitle.setTextSize(13);
+        assetTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        LinearLayout.LayoutParams assetTitleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        assetTitleLp.topMargin = dp(12);
+        card.addView(assetTitle, assetTitleLp);
+
+        LinearLayout assetRow = new LinearLayout(this);
+        assetRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams assetRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        assetRowLp.topMargin = dp(6);
+        card.addView(assetRow, assetRowLp);
+
+        final String[] assetKeys = {"builtin", "github", "local"};
+        final String[] assetNames = {"内置", "GitHub", "本地"};
+        mAssetPills = new TextView[assetKeys.length];
+        for (int i = 0; i < assetKeys.length; i++) {
+            final String key = assetKeys[i];
+            TextView pill = new TextView(this);
+            pill.setTextSize(13);
+            pill.setGravity(Gravity.CENTER);
+            pill.setPadding(dp(10), dp(7), dp(10), dp(8));
+            pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) {
+                plp.leftMargin = dp(6);
+            }
+            pill.setOnClickListener(v -> onAssetSourcePicked(key));
+            assetRow.addView(pill, plp);
+            mAssetPills[i] = pill;
+        }
+        paintAssetPills();
+
+        mAssetStatus = new TextView(this);
+        mAssetStatus.setTextSize(11.5f);
+        mAssetStatus.setTextColor(C_MUTED);
+        mAssetStatus.setLineSpacing(0, 1.25f);
+        LinearLayout.LayoutParams assetStatusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        assetStatusLp.topMargin = dp(8);
+        card.addView(mAssetStatus, assetStatusLp);
+
+        LinearLayout assetBtns = new LinearLayout(this);
+        assetBtns.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams assetBtnsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        assetBtnsLp.topMargin = dp(8);
+        card.addView(assetBtns, assetBtnsLp);
+        final String[] btnTexts = {"GitHub 同步", "选 SO", "选 KO", "恢复内置"};
+        final Runnable[] btnRuns = {
+                this::startGithubSync,
+                () -> pickAsset(true),
+                () -> pickAsset(false),
+                this::resetAssets,
+        };
+        for (int i = 0; i < btnTexts.length; i++) {
+            TextView b = assetButton(btnTexts[i], btnRuns[i]);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) {
+                blp.leftMargin = dp(5);
+            }
+            assetBtns.addView(b, blp);
+        }
+        refreshAssetStatus();
 
         TextView go = new TextView(this);
         go.setText("一键注入  ▶");
@@ -843,129 +1716,37 @@ public class MainActivity extends Activity {
     private View buildPhotoPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(0x00000000);
-        page.addView(buildPhotoHeader(), new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        page.setBackgroundColor(P_BG);
+        page.setPadding(dp(16), dp(16), dp(16), dp(0));
 
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(18), dp(2), dp(18), dp(12));
-        InkUi.Shards pBed = new InkUi.Shards(mD);
-        pBed.seed = 47;
-        pBed.count = 10;
-        pBed.minSizeDp = 20f;
-        pBed.maxSizeDp = 46f;
+        page.addView(buildPhotoHeader(), new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        LinearLayout statusCard = new LinearLayout(this);
-        statusCard.setOrientation(LinearLayout.HORIZONTAL);
-        statusCard.setGravity(Gravity.CENTER_VERTICAL);
-        statusCard.setPadding(dp(12), dp(12), dp(18), dp(16));
-        InkUi.JaggedBox sBox = new InkUi.JaggedBox(mD);
-        sBox.fill = C_CARD;
-        sBox.shadowDp = 3.5f;
-        sBox.jitterDp = 2.8f;
-        sBox.seed = 73;
-
-        InkUi.JaggedBox sUnder = new InkUi.JaggedBox(mD);
-        sUnder.fill = C_RED;
-        sUnder.borderColor = C_INK;
-        sUnder.borderDp = 2.2f;
-        sUnder.shadowDp = 0f;
-        sUnder.jitterDp = 4.2f;
-        sUnder.seed = 74;
-        android.graphics.drawable.Drawable[] sLayers = {sUnder, sBox};
-        android.graphics.drawable.LayerDrawable sStack =
-                new android.graphics.drawable.LayerDrawable(sLayers);
-        sStack.setLayerInset(1, 0, 0, dp(9), dp(9));
-        statusCard.setBackground(sBox);
-
-        mPhotoDot = new View(this);
-        mPhotoDot.setBackground(oval(0xFFC7C7CC));
-        statusCard.addView(mPhotoDot, new LinearLayout.LayoutParams(dp(7), dp(7)));
-
-        mPhotoStatus = new TextView(this);
-        mPhotoStatus.setText("等待连接相机");
-        mPhotoStatus.setTextColor(C_MUTED);
-        mPhotoStatus.setTextSize(12.5f);
-        mPhotoStatus.setIncludeFontPadding(false);
-        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        statusLp.leftMargin = dp(8);
-        statusCard.addView(mPhotoStatus, statusLp);
-        body.addView(statusCard, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout group = new LinearLayout(this);
-        group.setOrientation(LinearLayout.VERTICAL);
-        InkUi.JaggedBox gBox = new InkUi.JaggedBox(mD);
-        gBox.fill = C_CARD;
-        gBox.shadowDp = 5f;
-        gBox.jitterDp = 2.8f;
-        gBox.seed = 89;
-
-        InkUi.JaggedBox gUnder = new InkUi.JaggedBox(mD);
-        gUnder.fill = C_RED;
-        gUnder.borderColor = C_INK;
-        gUnder.borderDp = 2.4f;
-        gUnder.shadowDp = 0f;
-        gUnder.jitterDp = 5.0f;
-        gUnder.seed = 90;
-        android.graphics.drawable.Drawable[] gLayers = {gUnder, gBox};
-        android.graphics.drawable.LayerDrawable gStack =
-                new android.graphics.drawable.LayerDrawable(gLayers);
-        gStack.setLayerInset(1, dp(11), dp(11), 0, 0);
-        group.setBackground(gBox);
-        group.setPadding(0, 0, dp(7), dp(7));
-        LinearLayout.LayoutParams groupLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        groupLp.topMargin = dp(12);
-        body.addView(group, groupLp);
-
-        addTileAction(group, "↓", C_GREEN, false,
-                "从相机导入照片", "自动检测 USB，读取 DCIM 中的 JPEG",
-                this::pickCameraFolder);
-        addTileAction(group, "↻", 0xFF8E8E93, true,
-                "重新选择目录", "相机或存储卡换了时用",
-                this::resetCameraFolder);
-
-        LinearLayout section = new LinearLayout(this);
-        section.setOrientation(LinearLayout.HORIZONTAL);
-        section.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams sectionLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sectionLp.topMargin = dp(16);
-        body.addView(section, sectionLp);
-        section.addView(sectionLabelTorn("相机照片", 93));
-        View sectionSpacer = new View(this);
-        section.addView(sectionSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
-        mPhotoCount = new TextView(this);
-        mPhotoCount.setText("0 张");
-        mPhotoCount.setTextColor(C_INK);
-        mPhotoCount.setTextSize(10);
-        mPhotoCount.setPadding(dp(9), dp(5), dp(11), dp(7));
-        InkUi.TornBox cplate = new InkUi.TornBox(mD);
-        cplate.fill = C_RED;
-        cplate.ink = C_INK;
-        cplate.borderDp = 2f;
-        cplate.stepDp = 6f;
-        cplate.depthDp = 2f;
-        cplate.seed = 95;
-        mPhotoCount.setBackground(cplate);
-        mPhotoCount.setTextColor(0xFFFFFFFF);
-        section.addView(mPhotoCount);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        actLp.topMargin = dp(12);
+        TextView imp = uiPrimary("从相机导入照片");
+        imp.setTextSize(14);
+        imp.setOnClickListener(v -> pickCameraFolder());
+        TextView res = uiOutline("重新选择目录");
+        res.setTextSize(14);
+        res.setOnClickListener(v -> resetCameraFolder());
+        actions.addView(imp, new LinearLayout.LayoutParams(0, WRAP, 1.5f));
+        LinearLayout.LayoutParams rsLp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        rsLp.leftMargin = dp(10);
+        actions.addView(res, rsLp);
+        page.addView(actions, actLp);
 
         FrameLayout photoBox = new FrameLayout(this);
-        LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        boxLp.topMargin = dp(4);
-        body.addView(photoBox, boxLp);
+        LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(MATCH, 0, 1f);
+        boxLp.topMargin = dp(12);
+        page.addView(photoBox, boxLp);
 
         mPhotoGrid = new GridView(this);
         mPhotoGrid.setNumColumns(3);
         mPhotoGrid.setHorizontalSpacing(dp(6));
         mPhotoGrid.setVerticalSpacing(dp(6));
         mPhotoGrid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
-        mPhotoGrid.setPadding(dp(2), dp(2), dp(2), dp(2));
         mPhotoGrid.setClipToPadding(false);
         mPhotoGrid.setVisibility(View.GONE);
         mPhotoAdapter = new PhotoAdapter();
@@ -975,173 +1756,102 @@ public class MainActivity extends Activity {
                 showPhotoPreview(mPhotos.get(position));
             }
         });
-        photoBox.addView(mPhotoGrid, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        photoBox.addView(mPhotoGrid, new FrameLayout.LayoutParams(MATCH, MATCH));
 
         LinearLayout empty = new LinearLayout(this);
         empty.setOrientation(LinearLayout.VERTICAL);
         empty.setGravity(Gravity.CENTER);
-        InkUi.TornBox torn = new InkUi.TornBox(mD);
-        torn.fill = 0xFFFCFAF3;
-        torn.borderDp = 3.5f;
-        torn.stepDp = 11f;
-        torn.depthDp = 5.5f;
-        torn.seed = 77;
-        InkUi.Halftone tornDots = new InkUi.Halftone(mD);
-        tornDots.spacingDp = 7.5f;
-        tornDots.radiusDp = 1.6f;
-        tornDots.color = 0x205C1A82;
-        empty.setBackground(new android.graphics.drawable.LayerDrawable(
-                new Drawable[]{new android.graphics.drawable.ColorDrawable(C_BG), torn, tornDots}));
-
-        InkUi.P5Star emptyStar = new InkUi.P5Star(mD);
-        emptyStar.rim = C_RED;
-        emptyStar.core = 0x005C1A82;
-        emptyStar.rimDp = 5f;
-        emptyStar.innerRatio = 0.45f;
-        View starView = new View(this);
-        starView.setBackground(emptyStar);
-        LinearLayout.LayoutParams starLp = new LinearLayout.LayoutParams(dp(86), dp(86));
-        starLp.bottomMargin = dp(2);
-        empty.addView(starView, starLp);
-
-        TextView noFrames = new TextView(this);
-        noFrames.setText("NO FRAMES");
-        noFrames.setTextColor(C_RED);
-        noFrames.setTextSize(9);
-        noFrames.setLetterSpacing(0.34f);
-        noFrames.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
-        noFrames.setRotation(-7f);
-        LinearLayout.LayoutParams nfLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        nfLp.bottomMargin = dp(7);
-        empty.addView(noFrames, nfLp);
-
+        empty.setBackground(rounded(P_CARD, 18f, 0, 0));
         TextView emptyTitle = new TextView(this);
         emptyTitle.setText("还没有照片");
-        emptyTitle.setTextColor(C_INK);
-        emptyTitle.setTextSize(17);
-        emptyTitle.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
+        emptyTitle.setTextColor(P_TEXT);
+        emptyTitle.setTextSize(16);
         emptyTitle.setGravity(Gravity.CENTER);
+        emptyTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         empty.addView(emptyTitle);
         TextView emptySub = new TextView(this);
-        emptySub.setText("连接相机后点上方「从相机导入照片」");
-        emptySub.setTextColor(C_MUTED);
+        emptySub.setText("连接相机后点「从相机导入照片」");
+        emptySub.setTextColor(P_MUTED);
         emptySub.setTextSize(12);
         emptySub.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams emptySubLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        emptySubLp.topMargin = dp(6);
-        empty.addView(emptySub, emptySubLp);
+        LinearLayout.LayoutParams esLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        esLp.topMargin = dp(8);
+        empty.addView(emptySub, esLp);
         mPhotoEmpty = empty;
-        photoBox.addView(empty, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        photoBox.addView(empty, new FrameLayout.LayoutParams(MATCH, MATCH));
 
         TextView hint = new TextView(this);
         hint.setText("点按照片可预览，并保存单张到相册");
-        hint.setTextColor(0xFFAEAEB2);
+        hint.setTextColor(P_MUTED);
         hint.setTextSize(11);
         hint.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hintLp.topMargin = dp(2);
-        body.addView(hint, hintLp);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        hintLp.topMargin = dp(6);
+        page.addView(hint, hintLp);
 
-        LinearLayout photoLog = buildLogPanel(true);
-        LinearLayout.LayoutParams plogLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(126));
+        LinearLayout photoLog = buildCleanLogPanel(true);
+        LinearLayout.LayoutParams plogLp = new LinearLayout.LayoutParams(MATCH, dp(118));
         plogLp.topMargin = dp(8);
-        body.addView(photoLog, plogLp);
-
-        page.addView(body, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        page.addView(photoLog, plogLp);
         return page;
     }
 
     private LinearLayout buildPhotoHeader() {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.VERTICAL);
-        header.setPadding(dp(16), dp(20), dp(18), dp(6));
-        header.setBackground(new android.graphics.drawable.LayerDrawable(new Drawable[]{new android.graphics.drawable.ColorDrawable(C_BG), new InkUi.Halftone(mD)}));
+        header.setBackgroundColor(P_BG);
 
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView back = backButton();
-        top.addView(back, new LinearLayout.LayoutParams(dp(44), dp(44)));
-
-        TextView titleRedP = new TextView(this);
-        titleRedP.setText("照片");
-        titleRedP.setTextColor(C_RED);
-        titleRedP.setTextSize(30);
-        titleRedP.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
-        titleRedP.setIncludeFontPadding(false);
-        titleRedP.setTranslationX(dp(5));
-        titleRedP.setTranslationY(dp(5));
-
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
-        title.setText("照片");
-        title.setTextColor(C_INK);
-        title.setTextSize(30);
-        title.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
-        title.setIncludeFontPadding(false);
+        title.setText("图库");
+        title.setTextColor(P_TEXT);
+        title.setTextSize(23);
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        titleRow.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1f));
 
-        FrameLayout titleStackP = new FrameLayout(this);
-        titleStackP.setClipChildren(false);
-        titleStackP.addView(titleRedP);
-        titleStackP.addView(title);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        titleLp.leftMargin = dp(8);
-        top.addView(titleStackP, titleLp);
+        mPhotoCount = new TextView(this);
+        mPhotoCount.setText("0 张");
+        mPhotoCount.setTextSize(11);
+        mPhotoCount.setTextColor(P_MUTED);
+        mPhotoCount.setPadding(dp(9), dp(4), dp(9), dp(5));
+        mPhotoCount.setBackground(rounded(P_LINE, 9f, 0, 0));
+        titleRow.addView(mPhotoCount);
+        header.addView(titleRow);
+
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        srLp.topMargin = dp(8);
+        header.addView(statusRow, srLp);
+
+        mPhotoDot = new View(this);
+        mPhotoDot.setBackground(oval(P_MUTED));
+        statusRow.addView(mPhotoDot, new LinearLayout.LayoutParams(dp(7), dp(7)));
+
+        mPhotoStatus = new TextView(this);
+        mPhotoStatus.setText("等待连接相机");
+        mPhotoStatus.setTextColor(P_MUTED);
+        mPhotoStatus.setTextSize(12);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        stLp.leftMargin = dp(6);
+        statusRow.addView(mPhotoStatus, stLp);
 
         mExportAll = new TextView(this);
         mExportAll.setText("全部导出");
-        mExportAll.setTextColor(C_INK);
-        mExportAll.setTextSize(11);
-        mExportAll.setLetterSpacing(0.08f);
-        mExportAll.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
-        mExportAll.setGravity(Gravity.CENTER);
-        mExportAll.setPadding(dp(11), dp(7), dp(11), dp(8));
-        InkUi.InkBox eBox = new InkUi.InkBox(mD);
-        eBox.fill = 0xFFFFFFFF;
-        eBox.shadowDp = 3f;
-        mExportAll.setBackground(eBox);
-        mExportAll.setAlpha(0.35f);
+        mExportAll.setTextSize(12);
+        mExportAll.setTextColor(P_ACCENT);
+        mExportAll.setPadding(dp(8), dp(4), 0, dp(5));
         mExportAll.setEnabled(false);
-        InkUi.bounce(mExportAll);
+        mExportAll.setAlpha(0.35f);
         mExportAll.setOnClickListener(v -> {
             if (!mPhotos.isEmpty()) {
                 exportPhotos(new ArrayList<>(mPhotos));
             }
         });
-        top.addView(mExportAll);
-        header.addView(top);
-
-        View rule = new View(this);
-        rule.setBackgroundColor(C_RED);
-        LinearLayout.LayoutParams ruleLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
-        ruleLp.topMargin = dp(8);
-        header.addView(rule, ruleLp);
-
-        View ruleInk = new View(this);
-        ruleInk.setBackgroundColor(C_INK);
-        LinearLayout.LayoutParams ruleInkLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(2));
-        ruleInkLp.topMargin = dp(2);
-        header.addView(ruleInk, ruleInkLp);
-
-        TextView sub = new TextView(this);
-        sub.setText("相机照片预览与单张保存");
-        sub.setTextColor(C_MUTED);
-        sub.setTextSize(11.5f);
-        sub.setLetterSpacing(0.04f);
-        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        subLp.topMargin = dp(7);
-        header.addView(sub, subLp);
+        statusRow.addView(mExportAll);
         return header;
     }
 
@@ -1160,7 +1870,7 @@ public class MainActivity extends Activity {
         back.setClickable(true);
         back.setFocusable(true);
         InkUi.bounce(back);
-        back.setOnClickListener(v -> showPage(PAGE_MAIN));
+        back.setOnClickListener(v -> showPage(PAGE_INJECT));
         return back;
     }
 
@@ -1262,15 +1972,17 @@ public class MainActivity extends Activity {
     }
 
     private void showPage(int page) {
-        View out = mPage == PAGE_MAIN ? mMainPage
-                : (mPage == PAGE_INJECT ? mInjectPage : mPhotoPage);
-        View in = page == PAGE_MAIN ? mMainPage
-                : (page == PAGE_INJECT ? mInjectPage : mPhotoPage);
         mPage = page;
-        if (in == null) {
-            return;
+        if (mInjectPage != null) {
+            mInjectPage.setVisibility(page == PAGE_INJECT ? View.VISIBLE : View.GONE);
         }
-        InkUi.swapPage(out == in ? null : out, in);
+        if (mPhotoPage != null) {
+            mPhotoPage.setVisibility(page == PAGE_PHOTO ? View.VISIBLE : View.GONE);
+        }
+        if (mSettingsPage != null) {
+            mSettingsPage.setVisibility(page == PAGE_SETTINGS ? View.VISIBLE : View.GONE);
+        }
+        updateTabs();
         if (page == PAGE_PHOTO) {
             maybePromptForUsb();
         }
@@ -1278,8 +1990,8 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (mPage != PAGE_MAIN) {
-            showPage(PAGE_MAIN);
+        if (mPage != PAGE_INJECT) {
+            showPage(PAGE_INJECT);
         } else {
             super.onBackPressed();
         }
@@ -1443,12 +2155,12 @@ public class MainActivity extends Activity {
                 ImageView image = new ImageView(MainActivity.this);
                 image.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 image.setClipToOutline(true);
-                image.setBackground(rounded(0xFFE5E5EA, 10, 0, 0));
+                image.setBackground(rounded(P_LINE, 10, 0, 0));
                 cell.addView(image, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, dp(98)));
 
                 TextView name = new TextView(MainActivity.this);
-                name.setTextColor(0xFF6D6D72);
+                name.setTextColor(P_MUTED);
                 name.setTextSize(9.5f);
                 name.setSingleLine(true);
                 name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
@@ -1479,7 +2191,7 @@ public class MainActivity extends Activity {
             }
 
             holder.image.setImageDrawable(null);
-            holder.image.setBackground(rounded(0xFFE5E5EA, 10, 0, 0));
+            holder.image.setBackground(rounded(P_LINE, 10, 0, 0));
             mThumbExecutor.execute(() -> {
                 Bitmap bitmap = decodeSampled(photo.uri, 240);
                 if (bitmap == null) {
@@ -1582,7 +2294,7 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> {
             if (mPhotoStatus != null) {
                 mPhotoStatus.setText(text);
-                mPhotoStatus.setTextColor(color);
+                mPhotoStatus.setTextColor(P_TEXT);
             }
             if (mPhotoDot != null) {
                 mPhotoDot.setBackground(oval(dotColor));
@@ -1730,6 +2442,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_SO || requestCode == REQ_PICK_KO) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                importAsset(data.getData(), requestCode == REQ_PICK_SO);
+            }
+            return;
+        }
         if (requestCode != REQ_PICK_CAMERA || resultCode != RESULT_OK || data == null) {
             return;
         }
@@ -1870,7 +2588,7 @@ public class MainActivity extends Activity {
         if (mExportAll != null) {
             mExportAll.setEnabled(!photos.isEmpty());
             mExportAll.setAlpha(photos.isEmpty() ? 0.35f : 1f);
-            mExportAll.setTextColor(C_INK);
+            mExportAll.setTextColor(P_TEXT);
         }
 
         if (photos.isEmpty()) {
@@ -1911,7 +2629,7 @@ public class MainActivity extends Activity {
 
         TextView name = new TextView(this);
         name.setText(photo.name);
-        name.setTextColor(C_TEXT);
+        name.setTextColor(P_TEXT);
         name.setTextSize(14);
         name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         name.setMaxLines(1);
@@ -1922,15 +2640,18 @@ public class MainActivity extends Activity {
         box.addView(name, nameLp);
 
         TextView meta = new TextView(this);
-        meta.setText(formatSize(photo.size) + "  ·  保存到 Pictures/A7R3Probe");
-        meta.setTextColor(C_MUTED);
+        meta.setText(formatSize(photo.size) + "  ·  保存到 Pictures/A7R3A");
+        meta.setTextColor(P_MUTED);
         meta.setTextSize(12);
         LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         metaLp.topMargin = dp(3);
         box.addView(meta, metaLp);
 
-        AlertDialog dialog = new AlertDialog.Builder(this)
+        AlertDialog.Builder previewBuilder = new AlertDialog.Builder(this,
+                mDark ? android.R.style.Theme_Material_Dialog_Alert
+                        : android.R.style.Theme_Material_Light_Dialog_Alert);
+        AlertDialog dialog = previewBuilder
                 .setView(box)
                 .setNegativeButton("关闭", null)
                 .setPositiveButton("保存到相册", null)
@@ -2009,7 +2730,7 @@ public class MainActivity extends Activity {
             }
             final int saved = ok;
             runOnUiThread(() -> Toast.makeText(this,
-                    "已保存 " + saved + " 张到 Pictures/A7R3Probe",
+                    "已保存 " + saved + " 张到 Pictures/A7R3A",
                     Toast.LENGTH_SHORT).show());
         }, "photo-export").start();
     }
@@ -2025,7 +2746,7 @@ public class MainActivity extends Activity {
                 values.put(MediaStore.Images.Media.DISPLAY_NAME, p.name);
                 values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
                 values.put(MediaStore.Images.Media.RELATIVE_PATH,
-                        Environment.DIRECTORY_PICTURES + "/A7R3Probe");
+                        Environment.DIRECTORY_PICTURES + "/A7R3A");
                 values.put(MediaStore.Images.Media.IS_PENDING, 1);
                 Uri outUri = getContentResolver().insert(
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
@@ -2054,7 +2775,7 @@ public class MainActivity extends Activity {
                 getContentResolver().update(outUri, values, null, null);
             } else {
                 File dir = new File(getExternalFilesDir(Environment.DIRECTORY_PICTURES),
-                        "A7R3Probe");
+                        "A7R3A");
                 if (!dir.exists() && !dir.mkdirs()) {
                     throw new IOException("无法创建输出目录");
                 }
@@ -2113,6 +2834,15 @@ public class MainActivity extends Activity {
 
     private int dp(float v) {
         return (int) (v * mD + 0.5f);
+    }
+
+    private void paintModelPill(TextView pill, String key, String name) {
+        boolean on = key.equals(mModel);
+        pill.setText(on ? ("● " + name) : name);
+        pill.setTextColor(on ? 0xFFFFFFFF : C_TEXT);
+        pill.setBackground(on
+                ? rounded(C_RED, 3f, C_INK, 1.6f)
+                : rounded(0x00000000, 3f, C_INK, 1.2f));
     }
 
     private GradientDrawable rounded(int fill, float radiusDp, int stroke, float strokeDp) {
@@ -2179,6 +2909,7 @@ public class MainActivity extends Activity {
                     setInjectPill("失败", 0xFFFF3B30);
                     return;
                 }
+                UsbBridge.LOGGER = this::log;
                 log("Sony 设备：" + (bridge.describe().isEmpty() ? "未发现" : bridge.describe()));
 
                 UsbDevice dev = bridge.findCamera();
@@ -2195,7 +2926,7 @@ public class MainActivity extends Activity {
                         return;
                     }
                     setInjectPill("切换模式", C_BLUE);
-                    int fd = bridge.open(dev, 30000);
+                    int fd = bridge.open(dev, 60000);
                     if (fd < 0) {
                         log("!! 相机授权被拒绝或打开失败");
                         setInjectPill("失败", 0xFFFF3B30);
@@ -2211,7 +2942,7 @@ public class MainActivity extends Activity {
                         return;
                     }
                     setInjectPill("等待重枚举", C_BLUE);
-                    dev = bridge.waitForService(20000);
+                    dev = bridge.waitForService(30000);
                     if (dev == null) {
                         log("!! 相机没回到 Service Mode，拔插一次再试");
                         setInjectPill("失败", 0xFFFF3B30);
@@ -2219,7 +2950,7 @@ public class MainActivity extends Activity {
                     }
                 }
 
-                int fd = bridge.open(dev, 30000);
+                int fd = bridge.open(dev, 60000);
                 if (fd < 0) {
                     log("!! 打开 Service Mode 设备失败");
                     setInjectPill("失败", 0xFFFF3B30);
@@ -2228,8 +2959,14 @@ public class MainActivity extends Activity {
                 String script = inject ? "m2_deploy.py" : "quit.py";
                 setInjectPill(inject ? "注入中" : "退出中", C_BLUE);
                 log(">>> " + script);
+                java.util.List<String> extraArgs = new java.util.ArrayList<>();
+                if (inject) {
+                    // 本 APK 只支持 A7R3A，机型不再可选。
+                    extraArgs.add("--model");
+                    extraArgs.add("A7R3A");
+                }
                 int rc = PythonRuntime.run(MainActivity.this, script, bridge.descriptor(),
-                        withLut, 900, this::log);
+                        withLut, 900, this::log, extraArgs);
                 bridge.close();
                 if (rc == 0) {
                     setInjectPill(inject ? "注入完成" : "已退出", C_GREEN);
@@ -2246,6 +2983,131 @@ public class MainActivity extends Activity {
                 mInjectRunning = false;
             }
         }, "a7r3-inject").start();
+    }
+
+    // ------------------------------------------------------ SO / KO source
+
+    private TextView assetButton(String text, Runnable onClick) {
+        TextView b = new TextView(this);
+        b.setText(text);
+        b.setTextSize(11.5f);
+        b.setTextColor(C_INK);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(4), dp(7), dp(4), dp(8));
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setBackground(rounded(0x00000000, 3f, C_INK, 1.2f));
+        b.setClickable(true);
+        b.setOnClickListener(v -> onClick.run());
+        return b;
+    }
+
+    private void paintAssetPills() {
+        if (mAssetPills == null) {
+            return;
+        }
+        final String[] keys = {"builtin", "github", "local"};
+        final String[] names = {"内置", "GitHub", "本地"};
+        for (int i = 0; i < mAssetPills.length && i < keys.length; i++) {
+            boolean on = keys[i].equals(mAssetSource);
+            mAssetPills[i].setText(on ? ("● " + names[i]) : names[i]);
+            mAssetPills[i].setTextColor(on ? 0xFFFFFFFF : C_TEXT);
+            mAssetPills[i].setBackground(on ? rounded(C_RED, 3f, C_INK, 1.6f)
+                    : rounded(0x00000000, 3f, C_INK, 1.2f));
+        }
+    }
+
+    private void setAssetSource(String key) {
+        mAssetSource = key;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_ASSET_SOURCE, key).apply();
+        paintAssetPills();
+    }
+
+    private void onAssetSourcePicked(String key) {
+        if ("builtin".equals(key)) {
+            resetAssets();
+            return;
+        }
+        setAssetSource(key);
+        if ("github".equals(key)) {
+            startGithubSync();
+        } else {
+            pickAsset(true);
+        }
+    }
+
+    private void resetAssets() {
+        AssetStore.clear(this);
+        setAssetSource("builtin");
+        refreshAssetStatus();
+        log("[*] SO / KO 已切回内置（随 APK 打包）");
+    }
+
+    private void refreshAssetStatus() {
+        if (mAssetStatus != null) {
+            mAssetStatus.setText(AssetStore.describe(this));
+        }
+    }
+
+    private void startGithubSync() {
+        if (mInjectRunning) {
+            log("注入进行中，稍后再同步。");
+            return;
+        }
+        setInjectPill("同步中", C_BLUE);
+        if (mAssetStatus != null) {
+            mAssetStatus.setText("正在从 GitHub 同步最新 SO / KO…");
+        }
+        new Thread(() -> {
+            try {
+                final String tag = AssetStore.syncFromGitHub(MainActivity.this, this::log);
+                runOnUiThread(() -> {
+                    setAssetSource("github");
+                    refreshAssetStatus();
+                    setInjectPill("就绪", C_GREEN);
+                    log("[+] SO / KO 已同步: " + tag + " · "
+                            + AssetStore.describe(MainActivity.this));
+                });
+            } catch (Throwable t) {
+                runOnUiThread(() -> {
+                    refreshAssetStatus();
+                    setInjectPill("同步失败", 0xFFFF3B30);
+                    log("!! GitHub 同步失败: " + t);
+                });
+            }
+        }, "a7r3-gh-sync").start();
+    }
+
+    private void pickAsset(boolean isSo) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, isSo ? REQ_PICK_SO : REQ_PICK_KO);
+        } catch (Throwable t) {
+            log("!! 打不开文件选择器: " + t);
+        }
+    }
+
+    private void importAsset(Uri uri, boolean isSo) {
+        if (mAssetStatus != null) {
+            mAssetStatus.setText("正在导入…");
+        }
+        new Thread(() -> {
+            try {
+                AssetStore.importUri(MainActivity.this, uri, isSo, this::log);
+                runOnUiThread(() -> {
+                    setAssetSource("local");
+                    refreshAssetStatus();
+                    log("[+] 当前 SO / KO：" + AssetStore.describe(MainActivity.this));
+                });
+            } catch (Throwable t) {
+                runOnUiThread(() -> {
+                    refreshAssetStatus();
+                    log("!! 导入失败: " + t);
+                });
+            }
+        }, "a7r3-asset").start();
     }
 
     private void setInjectPill(String text, int color) {
@@ -2265,15 +3127,15 @@ public class MainActivity extends Activity {
     private int logColor(String s) {
         String t = s.trim();
         if (t.startsWith("!!") || t.contains("FAIL") || t.contains("失败")) {
-            return 0xFFFF3B30;
+            return mDark ? 0xFFFF7B72 : 0xFFFF3B30;
         }
         if (t.startsWith("[+]") || t.contains("PASS") || t.startsWith("OK")) {
-            return C_GREEN;
+            return mDark ? 0xFF6FD08C : 0xFF1F9D55;
         }
         if (t.startsWith("----") || t.startsWith("===") || t.startsWith("---")) {
-            return 0xFFFF9500;
+            return mDark ? 0xFFFFB74D : 0xFFFF9500;
         }
-        return C_LOG;
+        return P_LOG_TEXT;
     }
 
     private void appendLog(TextView view, ScrollView scroll, String text, int color) {

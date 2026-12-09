@@ -6,8 +6,48 @@
 和桌面端一样：**零 Flash 写入**，所有文件只落在相机的 `/tmp_bt/`（tmpfs），
 相机断电重启即恢复原厂状态。
 
-> 仅在 **ILCE-7RM3 固件 v3.10** 上验证过。风险与免责声明见仓库根目录
-> [`DISCLAIMER.md`](../DISCLAIMER.md)，手机方案不改变这些前提。
+> A7R3 侧仅在 **ILCE-7RM3 固件 v3.10** 上验证过；A7R3A 侧使用本项目
+> (`A7R3A-expanded-menu`) 的内核模块与菜单 `.so`，已在 **ILCE-7RM3A fw 1.00** 实机注入，
+> 但**手机链路本身尚未在 R3A 上跑通一遍**（桌面链路已验证）。
+> 风险与免责声明见仓库根目录 [`DISCLAIMER.md`](../DISCLAIMER.md)，手机方案不改变这些前提。
+
+---
+
+## 零、机型支持（A7R3 / A7R3A 自动识别）
+
+`inject` 会读取机身型号并自动切换**偏移**和**随包文件**，不需要手动选：
+
+| 机型 | USB PID（MSC → 服务模式） | libdl `dlopen` / `dlerror` | libc `svc` | 菜单 SO | 内核模块 | RAM 里 look 上限 |
+| --- | --- | --- | --- | --- | --- | --- |
+| ILCE-7RM3 (v3.10) | `0x0BFF` → `0x0336` | `0xBC9` / `0xE05` | `0x24F78` | `prebuilt/demo_native_tab7_ram.so` | `prebuilt/a7r3_fl4.ko` | 18 |
+| ILCE-7RM3A (fw 1.00) | `0x0D99` → `0x0336` | `0xBB1` / `0xDED` | `0x24F78` | `prebuilt/r3a/addon_lut.so` | `prebuilt/r3a/a7r3_fl4_r3a.ko` | 64 |
+
+> **A7R3A 建议显式指定机型**：机身的 USB 型号串不一定能区分 R3A，自动识别会落到
+> A7R3 档（用错内核模块会 `patch or rollback failed: -22`）。
+>
+> ```bash
+> inject --with-lut --model A7R3A
+> ```
+
+- 型号读不到 / 不是这两台时**默认拒绝**，`--force` 才会按 A7R3 偏移硬上；
+- R3A 的两个文件都来自 `A7R3A-expanded-menu` 项目的 V1.32 构建，
+  `prebuilt/r3a/lut/` 是随包的 6 个 LUT 包（60 个 look，GPL-3.0，见 `prebuilt/r3a/lut/NOTICE.md`）；
+- 两台的 KO/SO **不能混用**（旧内核只认 18 个 look，混用会 `cat=0`）。
+
+### LUT 怎么进相机
+
+手机在 Service Mode 下没有块设备权限，写不了卡的 FAT。所以 `--with-lut` 这样做：
+
+1. 把 `prebuilt/<机型>/lut/*.bin` 逐个上传到 `/tmp_bt/`；
+2. **合并成单一 bundle** 上传 `/tmp_bt/a7r3_looks.bin`——菜单模块直接从内存读它，
+   本次开机立即生效，不依赖卡的写权限；
+3. 顺带尝试 `cp` 到相机 shell 里可见的卡片挂载点下的 `LUT/`（成功会打印路径）；
+   看不到挂载点就跳过并提示，不影响第 2 步；
+4. 要在相机上确认：第 7 大类 → 第 2 页 → **刷新 SD 卡 LUT 包** → 应显示
+   "加载成功！共 60 个 LUT"（R3A）。
+
+> 卡里的那份是给**重启后**用的（`/tmp_bt` 是 tmpfs，重启即空）；
+> 没拷进卡也不影响当次使用，只是下次开机会回到"没有 LUT"。
 
 ---
 
@@ -77,7 +117,8 @@ ALL_OK
 相机开机、设为 Mass Storage、插上 OTG 线，然后只敲一条命令：
 
 ```bash
-inject
+inject                # 仅菜单
+inject --with-lut     # 菜单 + LUT 内核模块（进程内无法卸载，需断电清除）
 ```
 
 它会自动：

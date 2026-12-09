@@ -10,6 +10,8 @@ build/
 !prebuilt/archive/*.so
 *.bin
 !prebuilt/lut/*.bin
+!prebuilt/r3a/*.so
+!prebuilt/r3a/lut/*.bin
 
 # Local developer paths & generated/proprietary local headers (NEVER commit)
 .env.local

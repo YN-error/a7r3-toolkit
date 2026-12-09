@@ -89,7 +89,7 @@ from pmca.usb.sony import SONY_ID_PRODUCT_SENSER, SONY_ID_VENDOR  # noqa: E402
 deploy_ram.SONY_ID_VENDOR = SONY_ID_VENDOR
 deploy_ram.SONY_ID_PRODUCT_SENSER = SONY_ID_PRODUCT_SENSER
 
-SENSER_PID = 0x0336
+SENSER_PIDS = (0x02A9, 0x0336)   # Service Mode（实测 A7R3A 也是 0x0336）
 
 
 class _TeeOut:
@@ -199,7 +199,7 @@ def _interface0_setting0(dev, handle):
     return next(iter(itf.iterSettings()), None)
 
 
-def main(fd, with_lut=False):
+def main(fd, with_lut=False, force_model=None):
     log_path = os.path.join(os.path.expanduser("~"), "m2.log")
     try:
         sys.stdout = _TeeOut(sys.stdout, log_path)
@@ -215,8 +215,9 @@ def main(fd, with_lut=False):
     dev = handle.getDevice()
     pid = dev.getProductID()
     print("STG1 pid 0x%04x" % pid)
-    if pid != SENSER_PID:
-        print("WRONG_DEVICE: not a Service Mode device - run the switch step first")
+    if pid not in SENSER_PIDS:
+        print("WRONG_DEVICE: 0x%04x 不是服务模式（应为 0x0336）" % pid)
+        print("  -> 先跑一次切换步骤（或重新插拔后再点注入）")
         return 9
 
     try:
@@ -316,9 +317,14 @@ def main(fd, with_lut=False):
             return 8
 
     camera_backend = SenserPlatformBackend(SonySenserCamera(device))
-    # The desktop flow runs this inside ensure_service_terminal(); the mobile path
-    # calls cmd_deploy() directly, so keep the same fail-closed model gate here.
-    deploy_ram.check_camera_model(device)
+    # 手机端只支持 ILCE-7RM3A（A7R3 支持已从本 APK 移除）。
+    if force_model not in (None, "", "A7R3A"):
+        print("!! 本 APK 只支持 A7R3A，收到 --model %r" % (force_model,))
+        return 2
+    deploy_ram.apply_model_profile("A7R3A")
+    model = "A7R3A"
+    print("[*] 机型: %s -> dlopen=%#x dlerror=%#x"
+          % (model, deploy_ram.LIBDL_DLOPEN_OFF, deploy_ram.LIBDL_DLERROR_OFF))
 
     # Optional pre-flight diagnostics: only runs when ~/a7r3/.diag exists.
     # Terminal traffic rides ep=1; file control defaults to ep=0, so the probe
@@ -351,9 +357,14 @@ def main(fd, with_lut=False):
         except Exception as exc:
             print("DIAG_SCSI_EP1 FAIL", type(exc).__name__, exc)
 
-    so_path = ROOT / "prebuilt" / "demo_native_tab7_ram.so"
-    lut_ko = ROOT / "prebuilt" / "a7r3_fl4.ko"
-    lut_dir = ROOT / "prebuilt" / "lut"
+    # Per-body artifacts: A7R3 uses the upstream menu .so + a7r3_fl4.ko,
+    # A7R3A uses this project's addon_lut.so + a7r3_fl4_r3a.ko.
+    paths = deploy_ram.model_paths(model)
+    so_path = paths["so"]
+    lut_ko = paths["ko"]
+    lut_dir = paths["lut_dir"]
+    probe_ko = paths["probe"]
+    probe_module = deploy_ram.MODEL_PROFILES[model]["probe_module"]
     lut_bundle = None
     # Drop your own ZVLOOK01 pack at ~/a7r3/looks.bin to override the bundled set.
     _override = ROOT / "looks.bin"
@@ -367,14 +378,14 @@ def main(fd, with_lut=False):
     use_lut = with_lut and lut_ko.is_file() and not (ROOT / ".no_lut").exists()
     if use_lut and lut_bundle is None and not (lut_dir is not None and lut_dir.is_dir()):
         lut_dir = None
-        print("[!] 未找到 prebuilt/lut/ 目录，本轮只加载 a7r3_fl4.ko，不会上传任何 LUT 包")
+        print("[!] 未找到 LUT 包目录 (%s)，本轮只加载内核模块，不会上传任何 LUT" % lut_dir)
     n_packs = 0
     lut_bytes = 0
     if use_lut and lut_dir is not None:
         for _p in sorted(lut_dir.glob("*.bin")):
             n_packs += 1
             lut_bytes += _p.stat().st_size
-    print("STG6 so", so_path.stat().st_size,
+    print("STG6 model", model, "so", so_path.stat().st_size,
           "lut_ko", lut_ko.stat().st_size if use_lut else 0,
           "lut_packs", n_packs if use_lut else 0,
           "lut_bytes", lut_bytes if use_lut else 0)
@@ -383,10 +394,19 @@ def main(fd, with_lut=False):
     # it after a7r3_fl4 is loaded would match against already-patched addresses
     # and report a false negative, so order matters.
     if use_lut:
-        probe_ko = ROOT / "prebuilt" / "a7r3_lut_probe.ko"
-        if probe_ko.is_file():
-            print("STG6b LUT_PROBE")
-            probe_rc = deploy_ram.cmd_probe_lut(camera_backend, sh, probe_ko)
+        if not probe_ko.is_file():
+            pass
+        elif model == "A7R3A":
+            # R3A probe is a DRYRUN build that always unloads itself; mismatches
+            # are a warning (the module refuses those sites on its own).
+            print("STG6b SITE_PROBE", probe_module)
+            probe_rc = deploy_ram.probe_sites_r3a(camera_backend, sh, probe_ko)
+            if probe_rc != 0:
+                print("[!] 站点探测有未匹配项（rc=%d）：可能不是 fw 1.00。" % probe_rc)
+                print("    继续注入，但未匹配的站点不会被挂钩。")
+        else:
+            print("STG6b LUT_PROBE", probe_module)
+            probe_rc = deploy_ram.cmd_probe_lut(camera_backend, sh, probe_ko, module=probe_module)
             if probe_rc != 0:
                 print("[!] 四管线可写性检查未通过（rc=%d）。" % probe_rc)
                 print("    钩子可能未挂全，建议关机拔电池后再试。本次不加载 LUT。")
@@ -419,7 +439,13 @@ if __name__ == "__main__":
 
     _argv = sys.argv[1:]
     _with_lut = "--with-lut" in _argv
-    _plain = [a for a in _argv if not a.startswith("--")]
+    _force_model = None
+    if "--model" in _argv:
+        _i = _argv.index("--model")
+        if _i + 1 < len(_argv):
+            _force_model = _argv[_i + 1]
+    _skip = {"--model", _force_model} if _force_model else {"--model"}
+    _plain = [a for a in _argv if not a.startswith("--") and a not in _skip]
     _raw = int(_plain[-1]) if _plain else None
     try:
         _fd, _how = resolve_fd(_raw)
@@ -433,7 +459,7 @@ if __name__ == "__main__":
     # interpreter shutdown and spray a scary (harmless) traceback after a
     # perfectly successful deploy. Skipping atexit keeps the log clean.
     try:
-        _rc = main(_fd, with_lut=_with_lut)
+        _rc = main(_fd, with_lut=_with_lut, force_model=_force_model)
     except SystemExit as _e:
         _rc = int(_e.code or 0)
     except BaseException:

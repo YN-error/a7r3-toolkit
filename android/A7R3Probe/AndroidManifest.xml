@@ -1,23 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.a7r3.probe"
-    android:versionCode="17"
-    android:versionName="1.2.1">
+    package="com.a7r3a.injector"
+    android:versionCode="32"
+    android:versionName="1.7.0">
 
     <!-- targetSdk 28：Android 10 起对 targetSdk>=29 的应用禁止在私有目录 execve
          (W^X)，而本工具需要跑自带的 CPython 解释器。此为本地 sideload 工具，
          不上 Play，38/28 的行为差异不影响功能。 -->
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="28" />
 
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
 
     <application
-        android:label="CinePivot"
+        android:label="A7R3A INJECTOR"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:debuggable="false"
         android:extractNativeLibs="true"
         android:theme="@style/AppTheme">
+
+        <provider
+            android:name=".ApkProvider"
+            android:authorities="com.a7r3a.injector.apk"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <activity
             android:name=".MainActivity"

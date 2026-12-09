@@ -57,6 +57,79 @@
 
 ---
 
+## v1.7.0 — 2026-12-09（UTC+8）
+
+同步桌面 **V1.70**：随包 SO/KO 与桌面完全一致（ddon_lut.so 626,076 B、7r3_fl4_r3a.ko 18,808 B、探针 16,904 B），4:3 实验已从桌面回滚，SO 回到 14bit 基线。
+
+### 变更
+
+- 内置资产更新：prebuilt/r3a/ 三个模块换为 V1.70 构建（6 包 LUT 不变，60 looks）；
+- 版本 `versionName 1.7.0` / `versionCode 32`，界面副标题 v1.7.0；
+- 桌面侧注入链修复（自提权 / 单进程绑还驱动 / `on_wait_senser`）不改变手机端接口；
+- 发布说明附上游 `.zplook` 风格包链接（nolan2628/ZVE10-Plugin）。
+
+## v1.6.0 — 2026-12-09（UTC+8）
+
+改名为 A7R3A INJECTOR，界面重做。
+
+### 变更
+
+- 应用/APK/Release 资产统一为 **A7R3A INJECTOR**，包名改为 **`com.a7r3a.injector`**
+  （独立应用，不再覆盖上游或旧版；旧版数据不迁移）；
+- 新 UI：浅灰底 + 白卡片 + 底部三标签 **注入 / 图库 / 设置**；
+  - 注入页单屏：机型支持 A7RM3A、SO/KO 仅显示内置、一键注入（默认带 LUT）+ 退出、日志导出；
+  - 图库页改成同一风格（导入 / 重选目录 / 网格 / 空态 / 照片日志导出）；
+  - 设置页：版本、暗色模式（跟随系统 / 白天 / 黑夜）、鸣谢 Kevin 与 YN、GitHub 仓库、
+    QQ 群 922040981、检查版本更新；
+- SO / KO 固定使用内置资源（V1.40 SO + R3A KO + 6 包 LUT），移除 GitHub 同步与本地覆盖；
+- 重绘应用图标；去除 UI 中 A7R3/A7RM3 旧机型字样；
+- versionCode 31 / versionName 1.6.0。
+
+### 产物
+
+| 文件 | 说明 |
+|---|---|
+| `A7R3A-INJECTOR-v1.6.0.apk` | 单 APK，内置 CPython 运行时 |
+
+## v1.5.2 — 2026-12-09（UTC+8）
+
+只保留 A7R3A，并让 SO / KO 可切换来源。
+
+### 变更
+
+- 机型固定 ILCE-7RM3A：UI 去掉「自动 / A7R3」；`m2_deploy.py` 对非 A7R3A 的
+  `--model` 直接退出；包内 R3 资产全部移除（菜单 SO、`a7r3_fl4.ko`、
+  `a7r3_lut_probe.ko`、`prebuilt/lut/`、`prebuilt/archive/`）
+- SO / KO 三来源：内置（APK）、GitHub（最新 Release zip，回退 raw/main）、
+  本地（系统文件选择器 + ELF/vermagic 校验）；覆盖文件在 `files/overrides/r3a/`，
+  「恢复内置」可清空
+- 新增 `INTERNET` 权限，仅用于 GitHub 同步
+
+### 产物
+
+| 文件 | 大小 | sha256 |
+|---|---:|---|
+| `A7R3Probe-v1.5.2.apk` | 见 Release | 见 Release |
+
+## v1.5.1 — 2026-12-08（UTC+8）
+
+同步 A7R3A 拓展菜单 **V1.40** 的菜单模块。
+
+### 变更
+
+- 随包 `prebuilt/r3a/addon_lut.so` 换成 V1.40（535,568 B）：UI 60fps 加速、
+  LUT 高光/阴影 + 13 档细调、单色 look 保护、EV 拨盘去重、恢复全部默认的二次确认、
+  「LUT 高光」标题修复
+- `a7r3_fl4_r3a.ko` / 站点探针 / 6 个 LUT 包未变（内核 ABI 不变，拔电池即恢复）
+- `SHA256SUMS` 补上 `prebuilt/r3a/` 的 SO / KO / 探针 / LUT 哈希
+
+### 产物
+
+| 文件 | 大小 | sha256 |
+|---|---:|---|
+| `A7R3Probe-v1.5.1.apk` | 13,095,573 B | `7d1b6d60e7361646ebaaae3cb1b46ceb96f95b399999cbf8081774aa9e046334` |
+
+> v1.3.x / v1.4.x / v1.5.0 的逐版记录见 GitHub Releases；本文件从 v1.5.1 起继续维护。
 ## v1.2.1 — 2026-12-05（UTC+8）
 
 维护版，功能与 v1.2.0 相同。

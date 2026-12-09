@@ -1,4 +1,4 @@
-package com.a7r3.probe;
+package com.a7r3a.injector;
 
 import android.content.Context;
 import android.content.res.AssetManager;
@@ -108,6 +108,12 @@ final class PythonRuntime {
     /** 运行一个脚本，返回退出码；输出逐行喂给 sink。usbFd 为 null 表示不需要 USB。 */
     static int run(Context ctx, String script, FileDescriptor usbFd, boolean withLut,
                    long timeoutSec, Sink sink) throws IOException, InterruptedException {
+        return run(ctx, script, usbFd, withLut, timeoutSec, sink, null);
+    }
+
+    static int run(Context ctx, String script, FileDescriptor usbFd, boolean withLut,
+                   long timeoutSec, Sink sink, List<String> extra)
+            throws IOException, InterruptedException {
         File prefix = prefix(ctx);
         File scriptFile = new File(scriptDir(ctx), script);
         if (!scriptFile.isFile()) {
@@ -119,6 +125,9 @@ final class PythonRuntime {
         cmd.add(scriptFile.getAbsolutePath());
         if (withLut) {
             cmd.add("--with-lut");
+        }
+        if (extra != null) {
+            cmd.addAll(extra);
         }
         if (usbFd != null) {
             // 描述符被 dup 到子进程的 stdin，脚本按 fd 0 认领。

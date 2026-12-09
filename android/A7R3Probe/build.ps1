@@ -1,6 +1,6 @@
 #requires -Version 7.0
 <#
-    构建 A7R3Probe.apk（单 APK 版，不依赖 Termux）。
+    构建 A7R3A-INJECTOR.apk（单 APK 版，不依赖 Termux）。
 
     与旧版区别：
       * assets/ 里带 CPython 3.14.10 运行时（py-runtime.tar.gz）与注入脚本树
@@ -162,11 +162,11 @@ if (-not (Test-Path $KS)) {
 }
 & "$BT\apksigner.bat" sign `
     --ks $KS --ks-pass pass:android --key-pass pass:android `
-    --out "$OUT\A7R3Probe.apk" "$OUT\aligned.apk"
+    --out "$OUT\A7R3A-INJECTOR.apk" "$OUT\aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "apksigner sign failed" }
 
-& "$BT\apksigner.bat" verify "$OUT\A7R3Probe.apk"
+& "$BT\apksigner.bat" verify "$OUT\A7R3A-INJECTOR.apk"
 
-$apk = Get-Item "$OUT\A7R3Probe.apk"
+$apk = Get-Item "$OUT\A7R3A-INJECTOR.apk"
 Write-Host ""
 Write-Host ("OK  " + $apk.FullName + "  " + [math]::Round($apk.Length / 1MB, 2) + " MB")
